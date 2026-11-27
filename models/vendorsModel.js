@@ -11,13 +11,26 @@ const truthyFlag = (value) =>
   value === 't' ||
   String(value).toLowerCase() === 'true';
 
+/** Run DDL at most once per pool — never on every vendor list/detail read. */
+const ensureVendorSupplyPromiseByPool = new WeakMap();
 const ensureVendorSupplyColumns = async (dbPool) => {
-  await dbPool.query(`
+  if (!dbPool) return;
+  let pending = ensureVendorSupplyPromiseByPool.get(dbPool);
+  if (!pending) {
+    pending = dbPool
+      .query(`
     ALTER TABLE "tblVendors"
       ADD COLUMN IF NOT EXISTS product_supply boolean DEFAULT false,
       ADD COLUMN IF NOT EXISTS service_supply boolean DEFAULT false,
       ADD COLUMN IF NOT EXISTS spare_supply boolean DEFAULT false
-  `);
+  `)
+      .catch((err) => {
+        ensureVendorSupplyPromiseByPool.delete(dbPool);
+        throw err;
+      });
+    ensureVendorSupplyPromiseByPool.set(dbPool, pending);
+  }
+  await pending;
 };
 
 const attachVendorSupplyFlags = async (vendors) => {
@@ -99,17 +112,22 @@ const getAllVendors = async (org_id, userBranchCode, hasSuperAccess = false, ser
   query += ` ORDER BY created_on DESC`;
   
   const dbPool = getDb();
-  await ensureVendorSupplyColumns(dbPool);
+  // Never ALTER on list reads — DDL locks block approval/workflow queries.
+  // Skip cross-table supply enrichment on list; column flags + FE filters are enough for dropdowns.
   const result = await dbPool.query(query, params);
   console.log('Query executed successfully, found vendors:', result.rows.length);
-  return attachVendorSupplyFlags(result.rows);
+  return result.rows.map((row) => ({
+    ...row,
+    product_supply: truthyFlag(row.product_supply),
+    service_supply: truthyFlag(row.service_supply),
+    spare_supply: truthyFlag(row.spare_supply),
+  }));
 };
 
 // Get vendor by ID from tenant database context only
 const getVendorById = async (vendorId) => {
   const dbPool = getDb();
   try {
-    await ensureVendorSupplyColumns(dbPool);
     const result = await dbPool.query('SELECT * FROM "tblVendors" WHERE vendor_id = $1', [vendorId]);
     if (result.rows && result.rows.length > 0) {
       return attachVendorSupplyFlags(result.rows[0]);

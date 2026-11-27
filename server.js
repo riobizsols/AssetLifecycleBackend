@@ -294,6 +294,7 @@ app.use("/api/purchase-requirement-report", purchaseRequirementReportRoutes);
 app.use("/api/utilities", utilityRoutes);
 app.use("/api/consumables", consumablesRoutes);
 app.use("/api/opc", opcRoutes);
+app.use("/api/production", require("./routes/productionRoutes"));
 app.use("/api/qa-audit", qaAuditReportRoutes);
 app.use("/api/spare-parts-report", sparePartsReportRoutes);
 

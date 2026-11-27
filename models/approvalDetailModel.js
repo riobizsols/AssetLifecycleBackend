@@ -179,12 +179,15 @@ async function getUserRoleIds(userId) {
   return [...new Set(result.rows.map((r) => r.job_role_id).filter(Boolean))];
 }
 
+let cachedSystemAdminRoleName = null;
 async function getSystemAdminRoleName() {
+  if (cachedSystemAdminRoleName) return cachedSystemAdminRoleName;
   const result = await getDb().query(
     `SELECT text FROM "tblJobRoles" WHERE job_role_id = $1 LIMIT 1`,
     [SYSTEM_ADMIN_JOB_ROLE_ID]
   );
-  return result.rows[0]?.text || 'System Administrator';
+  cachedSystemAdminRoleName = result.rows[0]?.text || 'System Administrator';
+  return cachedSystemAdminRoleName;
 }
 
 async function getActorRoleIdsByUserId(userIds = []) {
@@ -2912,28 +2915,6 @@ const getApprovalDetailByWfamshId = async (wfamshId, orgId = 'ORG001') => {
   }
   
   try {
-    // First, let's check if there are any records for this wfamsh_id at all
-    const basicQuery = `
-      SELECT COUNT(*) as total_records
-      FROM "tblWFAssetMaintSch_D" wfd
-      INNER JOIN "tblWFAssetMaintSch_H" wfh ON wfd.wfamsh_id = wfh.wfamsh_id
-      WHERE wfd.wfamsh_id = $1 AND wfd.org_id = $2
-    `;
-    
-    const basicResult = await getDb().query(basicQuery, [wfamshId, orgId]);
-    console.log('Basic check - Total records for wfamsh_id:', basicResult.rows[0].total_records);
-    
-    // Let's check what status values exist for this wfamsh_id
-    const statusQuery = `
-      SELECT wfd.status as detail_status, wfh.status as header_status, wfd.user_id, wfd.changed_on
-      FROM "tblWFAssetMaintSch_D" wfd
-      INNER JOIN "tblWFAssetMaintSch_H" wfh ON wfd.wfamsh_id = wfh.wfamsh_id
-      WHERE wfd.wfamsh_id = $1 AND wfd.org_id = $2
-    `;
-    
-    const statusResult = await getDb().query(statusQuery, [wfamshId, orgId]);
-    console.log('Status check - All records for wfamsh_id:', statusResult.rows);
-    
     const query = `
       SELECT 
         wfd.wfamsd_id,
@@ -3045,96 +3026,103 @@ const getApprovalDetailByWfamshId = async (wfamshId, orgId = 'ORG001') => {
     
     const approvalDetails = result.rows;
 
-    console.log('🔍 Raw approval details from database:', approvalDetails);
-    console.log('🔍 Query parameters:', { orgId, wfamshId });
-    console.log('🔍 Number of records found:', approvalDetails.length);
-    
-    // Debug the first record specifically for emp_int_id and maintained_by
-    if (approvalDetails.length > 0) {
-      const firstRecord = approvalDetails[0];
-      console.log('🔍 First record debug:', {
-        wfamsh_id: firstRecord.wfamsh_id,
-        header_emp_int_id: firstRecord.header_emp_int_id,
-        vendor_id: firstRecord.vendor_id,
-        maintained_by: firstRecord.maintained_by,
-        asset_id: firstRecord.asset_id,
-        service_vendor_id: result.rows[0].service_vendor_id
-      });
-    }
-
     if (approvalDetails.length > 0) {
       // Get the first record for basic details
       const firstRecord = approvalDetails[0];
       
       // Check if this is vendor contract renewal (MT005) - no asset, no breakdown, no checklist
       const isVendorContractRenewal = firstRecord.maint_type_id === 'MT005';
+      const isBreakdownMaint = firstRecord.maint_type_id === 'MT004';
       
-      // Check for breakdown information linked to this workflow (only if not MT005 and asset exists)
-      let breakdownInfo = null;
-      let checklistItems = [];
-      
+      // Run secondary lookups in parallel — never sequentially
+      const changedByIds = approvalDetails.map((d) => d.changed_by).filter(Boolean);
+      const secondaryJobs = [
+        getSystemAdminRoleName(),
+        changedByIds.length ? getActorRoleIdsByUserId(changedByIds) : Promise.resolve({}),
+      ];
+
       if (!isVendorContractRenewal && firstRecord.asset_id) {
-      const breakdownQuery = `
-        SELECT brd.abr_id, brd.atbrrc_id, brd.description as breakdown_description, brc.text as breakdown_reason, brd.decision_code
-        FROM "tblAssetBRDet" brd
-        LEFT JOIN "tblATBRReasonCodes" brc ON brd.atbrrc_id = brc.atbrrc_id
-        WHERE brd.asset_id = $1
-          AND brd.org_id = $2
-          AND brd.decision_code IN ('BF01', 'BF02', 'BF03')
-          AND (
-            -- Match by workflow notes containing abr_id
-            EXISTS (
-              SELECT 1 FROM "tblWFAssetMaintSch_D" wfd
-              WHERE wfd.wfamsh_id = $3
-                AND wfd.org_id = $2
-                AND wfd.notes ILIKE '%' || brd.abr_id || '%'
+        secondaryJobs.push(getChecklistByAssetId(firstRecord.asset_id, orgId, wfamshId));
+        if (isBreakdownMaint) {
+          secondaryJobs.push(
+            getDb().query(
+              `
+                SELECT brd.abr_id, brd.atbrrc_id, brd.description as breakdown_description,
+                       brc.text as breakdown_reason, brd.decision_code
+                FROM "tblAssetBRDet" brd
+                LEFT JOIN "tblATBRReasonCodes" brc ON brd.atbrrc_id = brc.atbrrc_id
+                WHERE brd.asset_id = $1
+                  AND brd.org_id = $2
+                  AND brd.decision_code IN ('BF01', 'BF02', 'BF03')
+                ORDER BY brd.created_on DESC
+                LIMIT 1
+              `,
+              [firstRecord.asset_id, orgId]
             )
-            OR
-            -- For breakdown maintenance (MT004), get most recent breakdown
-            (EXISTS (
-              SELECT 1 FROM "tblWFAssetMaintSch_H" wfh
-              WHERE wfh.wfamsh_id = $3
-                AND wfh.org_id = $2
-                AND wfh.maint_type_id = 'MT004'
-            ))
-          )
-        ORDER BY brd.created_on DESC
-        LIMIT 1
-      `;
-      
-      const breakdownResult = await getDb().query(breakdownQuery, [firstRecord.asset_id, orgId, wfamshId]);
-        breakdownInfo = breakdownResult.rows.length > 0 ? breakdownResult.rows[0] : null;
-      
-      // Fetch regular checklist items for this asset
-      const regularChecklistItems = await getChecklistByAssetId(firstRecord.asset_id, orgId, wfamshId);
-      
-      // Build final checklist based on decision code
-      if (breakdownInfo) {
-        const breakdownChecklistItem = {
-          checklist_id: `BREAKDOWN-${breakdownInfo.abr_id}`,
-          text: breakdownInfo.breakdown_reason || breakdownInfo.atbrrc_id || 'Breakdown Reason',
-          at_main_freq_id: null,
-          is_breakdown: true,
-          breakdown_description: breakdownInfo.breakdown_description || null
-        };
-        
-        if (breakdownInfo.decision_code === 'BF02') {
-          // BF02: Only show breakdown reason as checklist
-          checklistItems = [breakdownChecklistItem];
-        } else if (breakdownInfo.decision_code === 'BF01') {
-          // BF01: Show regular checklist + breakdown reason
-          checklistItems = [...regularChecklistItems, breakdownChecklistItem];
+          );
         } else {
-          // BF03 or other: Show regular checklist only
-          checklistItems = regularChecklistItems;
+          secondaryJobs.push(Promise.resolve({ rows: [] }));
         }
       } else {
-        // No breakdown info: Show regular checklist
-        checklistItems = regularChecklistItems;
-        }
+        secondaryJobs.push(Promise.resolve([]), Promise.resolve({ rows: [] }));
+      }
+
+      if (firstRecord.group_id) {
+        secondaryJobs.push(
+          getDb().query(
+            `
+              SELECT
+                a.asset_id,
+                a.text as asset_name,
+                a.serial_number,
+                a.description,
+                a.service_vendor_id,
+                a.branch_id,
+                b.branch_code
+              FROM "tblAssetGroup_D" agd
+              INNER JOIN "tblAssets" a ON a.asset_id = agd.asset_id
+              LEFT JOIN "tblBranches" b ON a.branch_id = b.branch_id
+              WHERE agd.assetgroup_h_id = $1
+                AND a.org_id = $2
+              ORDER BY a.text ASC
+            `,
+            [firstRecord.group_id, orgId]
+          )
+        );
       } else {
-        // For MT005 (vendor contract renewal) or when asset_id is null, no checklist
-        checklistItems = [];
+        secondaryJobs.push(Promise.resolve({ rows: [] }));
+      }
+
+      const [
+        adminRoleName,
+        actorRoleMap,
+        regularChecklistItems,
+        breakdownResult,
+        groupAssetsResult,
+      ] = await Promise.all(secondaryJobs);
+
+      const breakdownInfo = breakdownResult?.rows?.[0] || null;
+      let checklistItems = [];
+      if (!isVendorContractRenewal && firstRecord.asset_id) {
+        const baseChecklist = Array.isArray(regularChecklistItems) ? regularChecklistItems : [];
+        if (breakdownInfo) {
+          const breakdownChecklistItem = {
+            checklist_id: `BREAKDOWN-${breakdownInfo.abr_id}`,
+            text: breakdownInfo.breakdown_reason || breakdownInfo.atbrrc_id || 'Breakdown Reason',
+            at_main_freq_id: null,
+            is_breakdown: true,
+            breakdown_description: breakdownInfo.breakdown_description || null
+          };
+          if (breakdownInfo.decision_code === 'BF02') {
+            checklistItems = [breakdownChecklistItem];
+          } else if (breakdownInfo.decision_code === 'BF01') {
+            checklistItems = [...baseChecklist, breakdownChecklistItem];
+          } else {
+            checklistItems = baseChecklist;
+          }
+        } else {
+          checklistItems = baseChecklist;
+        }
       }
 
       // Build workflow steps for this specific wfamsh_id
@@ -3159,11 +3147,6 @@ const getApprovalDetailByWfamshId = async (wfamshId, orgId = 'ORG001') => {
           ), null)
         : null;
 
-      const [adminRoleName, actorRoleMap] = await Promise.all([
-        getSystemAdminRoleName(),
-        getActorRoleIdsByUserId(approvalDetails.map((d) => d.changed_by)),
-      ]);
-
       const headerCompleted = firstRecord.header_status === 'CO';
       const approvedSequences = new Set(
         approvalDetails
@@ -3174,13 +3157,6 @@ const getApprovalDetailByWfamshId = async (wfamshId, orgId = 'ORG001') => {
       // Step 2+: Users in sequence order
       approvalDetails.forEach((detail, index) => {
         const stepNumber = index + 2; // Start from step 2
-        
-        console.log(`Processing detail ${index + 1}:`, {
-          user_id: detail.user_id,
-          user_name: detail.user_name,
-          detail_status: detail.detail_status,
-          sequence: detail.sequence
-        });
         
         let stepStatus = 'pending';
         let stepTitle = 'Awaiting';
@@ -3245,47 +3221,43 @@ const getApprovalDetailByWfamshId = async (wfamshId, orgId = 'ORG001') => {
         });
       });
 
-      // If this is a group maintenance, fetch all assets in the group
-      let groupAssets = [];
-      if (firstRecord.group_id) {
-        console.log(`Fetching all assets for group ${firstRecord.group_id}`);
-        const groupAssetsQuery = `
-          SELECT 
-            a.asset_id,
-            a.text as asset_name,
-            a.serial_number,
-            a.description,
-            a.service_vendor_id,
-            a.branch_id,
-            b.branch_code
-          FROM "tblAssets" a
-          LEFT JOIN "tblBranches" b ON a.branch_id = b.branch_id
-          WHERE a.group_id = $1 AND a.org_id = $2
-          ORDER BY a.text ASC
-        `;
-        const groupAssetsResult = await getDb().query(groupAssetsQuery, [firstRecord.group_id, orgId]);
-        groupAssets = groupAssetsResult.rows.map(asset => ({
-          assetId: asset.asset_id,
-          assetName: asset.asset_name,
-          serialNumber: asset.serial_number,
-          description: asset.description,
-          vendorId: asset.service_vendor_id,
-          branchId: asset.branch_id,
-          branchCode: asset.branch_code
-        }));
-        console.log(`Found ${groupAssets.length} assets in group ${firstRecord.group_id}`);
-      }
+      const groupAssets = (groupAssetsResult?.rows || []).map((asset) => ({
+        assetId: asset.asset_id,
+        assetName: asset.asset_name,
+        serialNumber: asset.serial_number,
+        description: asset.description,
+        vendorId: asset.service_vendor_id,
+        branchId: asset.branch_id,
+        branchCode: asset.branch_code
+      }));
 
-      // Fetch complete vendor details including contract dates
-      let vendorDetails = null;
-      if (firstRecord.vendor_id) {
-        try {
-          vendorDetails = await getVendorById(firstRecord.vendor_id);
-        } catch (err) {
-          console.log('Could not fetch vendor details:', err.message);
-          vendorDetails = null;
-        }
-      }
+      // Vendor fields already come from the main JOIN — do not call getVendorById here
+      // (it ran ALTER TABLE on every read and could hang the approval spinner forever).
+      const vendorDetails = firstRecord.vendor_id
+        ? {
+            vendorName: firstRecord.vendor_name,
+            vendorId: firstRecord.vendor_id,
+            vendor_id: firstRecord.vendor_id,
+            vendor_name: firstRecord.vendor_name,
+            company_name: firstRecord.company_name,
+            company_email: firstRecord.company_email,
+            contact_person_name: firstRecord.contact_person_name,
+            contact_person_email: firstRecord.contact_person_email,
+            contact_person_number: firstRecord.contact_person_number,
+            address_line1: firstRecord.address_line1,
+            address_line2: firstRecord.address_line2,
+            city: firstRecord.city,
+            state: firstRecord.state,
+            pincode: firstRecord.pincode,
+            gst_number: firstRecord.gst_number,
+            cin_number: firstRecord.cin_number,
+            contract_start_date: firstRecord.contract_start_date,
+            contract_end_date: firstRecord.contract_end_date,
+            rating: firstRecord.rating || null,
+            int_status: firstRecord.vendor_status,
+            vendor_status: firstRecord.vendor_status || null,
+          }
+        : null;
 
       // Format the response
       const formattedDetail = {
@@ -3317,30 +3289,8 @@ const getApprovalDetailByWfamshId = async (wfamshId, orgId = 'ORG001') => {
         header_emp_int_id: firstRecord.header_emp_int_id || null,
         maintained_by: firstRecord.maintained_by || null,
         at_main_freq_id: firstRecord.at_main_freq_id || null,
-        vendorDetails: vendorDetails ? {
-          ...vendorDetails,
-          vendor_status: vendorDetails.int_status
-        } : {
-          vendorName: firstRecord.vendor_name,
-          vendorId: firstRecord.vendor_id,
-          vendor_name: firstRecord.vendor_name,
-          company_name: firstRecord.company_name,
-          company_email: firstRecord.company_email,
-          contact_person_name: firstRecord.contact_person_name,
-          contact_person_email: firstRecord.contact_person_email,
-          contact_person_number: firstRecord.contact_person_number,
-          address_line1: firstRecord.address_line1,
-          address_line2: firstRecord.address_line2,
-          city: firstRecord.city,
-          state: firstRecord.state,
-          pincode: firstRecord.pincode,
-          gst_number: firstRecord.gst_number,
-          cin_number: firstRecord.cin_number,
-          contract_start_date: vendorDetails?.contract_start_date || firstRecord.contract_start_date,
-          contract_end_date: vendorDetails?.contract_end_date || firstRecord.contract_end_date,
-          rating: vendorDetails?.rating || null,
-          vendor_status: firstRecord.vendor_status || null
-        },
+        vendorDetails,
+
         workflowSteps: workflowSteps,
         workflowDetails: approvalDetails,
         // Group asset maintenance information

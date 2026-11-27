@@ -21,7 +21,9 @@ const tenantPools = new Map();
 
 function tenantPoolMax() {
   const parsed = Number(process.env.TENANT_DB_POOL_MAX);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 5;
+  // Default 15: OPC/CBM + approval detail + UI easily exhaust a pool of 5 and
+  // surface as "timeout exceeded when trying to connect" (Matrikon collector 500s).
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 15;
 }
 
 function tenantRegistryPoolMax() {
@@ -376,7 +378,7 @@ async function getTenantPool(orgId) {
     buildPoolConfig(connectionString, {
       max: tenantPoolMax(),
       idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: parseInt(process.env.TENANT_CONNECT_TIMEOUT_MS || '5000', 10) || 5000,
+      connectionTimeoutMillis: parseInt(process.env.TENANT_CONNECT_TIMEOUT_MS || '15000', 10) || 15000,
     }),
   );
   attachPoolErrorHandler(pool, `TENANT POOL ${orgId}`);

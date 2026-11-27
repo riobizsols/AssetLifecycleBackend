@@ -1,0 +1,838 @@
+const { getDbFromContext } = require('../utils/dbContext');
+const { generateCustomId } = require('../utils/idGenerator');
+const { ensureProductionSchema } = require('../utils/ensureProductionSchema');
+const oee = require('../services/oeeCalculator');
+
+const getDb = () => getDbFromContext();
+
+async function ensure() {
+  await ensureProductionSchema(getDb());
+}
+
+const orgFilter = (alias, orgId, params) => {
+  if (!orgId) return { sql: '', params };
+  params.push(orgId);
+  return { sql: ` AND ${alias}.org_id = $${params.length}`, params };
+};
+
+/** Local wall-clock timestamp for Postgres `timestamp` columns (avoid toISOString UTC skew). */
+function formatLocalSqlTimestamp(value) {
+  const d = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/* -------------------- Shifts -------------------- */
+exports.listShifts = async (orgId) => {
+  await ensure();
+  const params = [];
+  const f = orgFilter('s', orgId, params);
+  const { rows } = await getDb().query(
+    `SELECT s.* FROM "tblShifts" s
+     WHERE COALESCE(s.int_status, 1) = 1 ${f.sql}
+     ORDER BY s.shift_start_time ASC`,
+    params,
+  );
+  return rows;
+};
+
+exports.createShift = async ({ shift_name, shift_start_time, shift_end_time, org_id, user_id }) => {
+  await ensure();
+  const shift_id = await generateCustomId('shift', 3);
+  await getDb().query(
+    `INSERT INTO "tblShifts"
+       (shift_id, shift_name, shift_start_time, shift_end_time, org_id, int_status, created_by, created_on, changed_by, changed_on)
+     VALUES ($1,$2,$3::time,$4::time,$5,1,$6,NOW(),$6,NOW())`,
+    [shift_id, shift_name, shift_start_time, shift_end_time, org_id, user_id],
+  );
+  return exports.getShift(shift_id, org_id);
+};
+
+exports.getShift = async (shiftId, orgId) => {
+  await ensure();
+  const params = [shiftId];
+  const f = orgFilter('s', orgId, params);
+  const { rows } = await getDb().query(
+    `SELECT s.* FROM "tblShifts" s WHERE s.shift_id = $1 ${f.sql}`,
+    params,
+  );
+  return rows[0] || null;
+};
+
+exports.updateShift = async (shiftId, { shift_name, shift_start_time, shift_end_time, int_status, org_id, user_id }) => {
+  await ensure();
+  await getDb().query(
+    `UPDATE "tblShifts" SET
+       shift_name = COALESCE($2, shift_name),
+       shift_start_time = COALESCE($3::time, shift_start_time),
+       shift_end_time = COALESCE($4::time, shift_end_time),
+       int_status = COALESCE($5, int_status),
+       changed_by = $6, changed_on = NOW()
+     WHERE shift_id = $1 AND ($7::text IS NULL OR org_id = $7)`,
+    [shiftId, shift_name, shift_start_time, shift_end_time, int_status, user_id, org_id || null],
+  );
+  return exports.getShift(shiftId, org_id);
+};
+
+exports.deleteShift = async (shiftId, orgId) => {
+  await ensure();
+  await getDb().query(
+    `UPDATE "tblShifts" SET int_status = 0, changed_on = NOW()
+     WHERE shift_id = $1 AND ($2::text IS NULL OR org_id = $2)`,
+    [shiftId, orgId || null],
+  );
+  return { shift_id: shiftId, deleted: true };
+};
+
+/* -------------------- Production Lines -------------------- */
+exports.listLines = async (orgId) => {
+  await ensure();
+  const params = [];
+  const f = orgFilter('l', orgId, params);
+  const { rows } = await getDb().query(
+    `SELECT l.*,
+       (SELECT COUNT(*)::int FROM "tblProductionLineAsset" pla
+         WHERE pla.line_id = l.line_id) AS asset_count
+     FROM "tblProductionLine" l
+     WHERE COALESCE(l.int_status, 1) = 1 ${f.sql}
+     ORDER BY l.line_name ASC`,
+    params,
+  );
+  return rows;
+};
+
+exports.getLine = async (lineId, orgId) => {
+  await ensure();
+  const params = [lineId];
+  const f = orgFilter('l', orgId, params);
+  const { rows } = await getDb().query(
+    `SELECT l.* FROM "tblProductionLine" l WHERE l.line_id = $1 ${f.sql}`,
+    params,
+  );
+  if (!rows[0]) return null;
+  const assets = await exports.listLineAssets(lineId, orgId);
+  return { ...rows[0], assets };
+};
+
+exports.createLine = async ({ line_name, description, org_id, user_id, asset_ids = [] }) => {
+  await ensure();
+  const line_id = await generateCustomId('production_line', 3);
+  await getDb().query(
+    `INSERT INTO "tblProductionLine"
+       (line_id, line_name, description, org_id, int_status, created_by, created_on, changed_by, changed_on)
+     VALUES ($1,$2,$3,$4,1,$5,NOW(),$5,NOW())`,
+    [line_id, line_name, description || null, org_id, user_id],
+  );
+  if (Array.isArray(asset_ids) && asset_ids.length) {
+    await exports.setLineAssets(line_id, asset_ids, org_id, user_id);
+  }
+  return exports.getLine(line_id, org_id);
+};
+
+exports.updateLine = async (lineId, { line_name, description, int_status, org_id, user_id, asset_ids }) => {
+  await ensure();
+  await getDb().query(
+    `UPDATE "tblProductionLine" SET
+       line_name = COALESCE($2, line_name),
+       description = COALESCE($3, description),
+       int_status = COALESCE($4, int_status),
+       changed_by = $5, changed_on = NOW()
+     WHERE line_id = $1 AND ($6::text IS NULL OR org_id = $6)`,
+    [lineId, line_name, description, int_status, user_id, org_id || null],
+  );
+  if (Array.isArray(asset_ids)) {
+    await exports.setLineAssets(lineId, asset_ids, org_id, user_id);
+  }
+  return exports.getLine(lineId, org_id);
+};
+
+exports.deleteLine = async (lineId, orgId) => {
+  await ensure();
+  await getDb().query(
+    `UPDATE "tblProductionLine" SET int_status = 0, changed_on = NOW()
+     WHERE line_id = $1 AND ($2::text IS NULL OR org_id = $2)`,
+    [lineId, orgId || null],
+  );
+  return { line_id: lineId, deleted: true };
+};
+
+exports.listLineAssets = async (lineId, orgId) => {
+  await ensure();
+  const params = [lineId];
+  let sql = `
+    SELECT pla.pla_id, pla.line_id, pla.asset_id, pla.sequence, pla.org_id,
+           a.text AS asset_name, a.serial_number, a.asset_type_id, at.text AS asset_type_name
+      FROM "tblProductionLineAsset" pla
+      JOIN "tblAssets" a ON a.asset_id = pla.asset_id
+      LEFT JOIN "tblAssetTypes" at ON at.asset_type_id = a.asset_type_id
+     WHERE pla.line_id = $1`;
+  if (orgId) {
+    params.push(orgId);
+    sql += ` AND pla.org_id = $${params.length}`;
+  }
+  sql += ` ORDER BY pla.sequence ASC, a.text ASC`;
+  const { rows } = await getDb().query(sql, params);
+  return rows;
+};
+
+exports.setLineAssets = async (lineId, assetIds, orgId, userId) => {
+  await ensure();
+  await getDb().query(`DELETE FROM "tblProductionLineAsset" WHERE line_id = $1`, [lineId]);
+  let seq = 1;
+  for (const assetId of assetIds.filter(Boolean)) {
+    const pla_id = await generateCustomId('production_line_asset', 3);
+    await getDb().query(
+      `INSERT INTO "tblProductionLineAsset"
+         (pla_id, line_id, asset_id, sequence, org_id, created_by, created_on, changed_by, changed_on)
+       VALUES ($1,$2,$3,$4,$5,$6,NOW(),$6,NOW())`,
+      [pla_id, lineId, assetId, seq++, orgId, userId],
+    );
+  }
+  return exports.listLineAssets(lineId, orgId);
+};
+
+/* -------------------- Machine Availability -------------------- */
+exports.listMachAvail = async ({ orgId, assetId, from, to } = {}) => {
+  await ensure();
+  const params = [];
+  let sql = `
+    SELECT m.*, a.text AS asset_name, a.serial_number
+      FROM "tblMachAvail" m
+      JOIN "tblAssets" a ON a.asset_id = m.asset_id
+     WHERE 1=1`;
+  if (orgId) {
+    params.push(orgId);
+    sql += ` AND m.org_id = $${params.length}`;
+  }
+  if (assetId) {
+    params.push(assetId);
+    sql += ` AND m.asset_id = $${params.length}`;
+  }
+  if (from) {
+    params.push(from);
+    sql += ` AND m.break_end >= $${params.length}::timestamp`;
+  }
+  if (to) {
+    params.push(to);
+    sql += ` AND m.break_start <= $${params.length}::timestamp`;
+  }
+  sql += ` ORDER BY m.break_start DESC`;
+  const { rows } = await getDb().query(sql, params);
+  return rows;
+};
+
+exports.createMachAvail = async ({ asset_id, break_start, break_end, reason, org_id, user_id }) => {
+  await ensure();
+  if (new Date(break_end) <= new Date(break_start)) {
+    throw new Error('break_end must be after break_start');
+  }
+  const machaval_id = await generateCustomId('mach_avail', 3);
+  await getDb().query(
+    `INSERT INTO "tblMachAvail"
+       (machaval_id, asset_id, break_start, break_end, reason, org_id, created_by, created_on, changed_by, changed_on)
+     VALUES ($1,$2,$3::timestamp,$4::timestamp,$5,$6,$7,NOW(),$7,NOW())`,
+    [machaval_id, asset_id, break_start, break_end, reason || null, org_id, user_id],
+  );
+  const { rows } = await getDb().query(`SELECT * FROM "tblMachAvail" WHERE machaval_id = $1`, [machaval_id]);
+  return rows[0];
+};
+
+exports.updateMachAvail = async (id, { asset_id, break_start, break_end, reason, org_id, user_id }) => {
+  await ensure();
+  await getDb().query(
+    `UPDATE "tblMachAvail" SET
+       asset_id = COALESCE($2, asset_id),
+       break_start = COALESCE($3::timestamp, break_start),
+       break_end = COALESCE($4::timestamp, break_end),
+       reason = COALESCE($5, reason),
+       changed_by = $6, changed_on = NOW()
+     WHERE machaval_id = $1 AND ($7::text IS NULL OR org_id = $7)`,
+    [id, asset_id, break_start, break_end, reason, user_id, org_id || null],
+  );
+  const { rows } = await getDb().query(`SELECT * FROM "tblMachAvail" WHERE machaval_id = $1`, [id]);
+  return rows[0] || null;
+};
+
+exports.deleteMachAvail = async (id, orgId) => {
+  await ensure();
+  await getDb().query(
+    `DELETE FROM "tblMachAvail" WHERE machaval_id = $1 AND ($2::text IS NULL OR org_id = $2)`,
+    [id, orgId || null],
+  );
+  return { machaval_id: id, deleted: true };
+};
+
+/* -------------------- Production Data -------------------- */
+exports.listProductionData = async ({ orgId, assetId, from, to, shiftId } = {}) => {
+  await ensure();
+  const params = [];
+  let sql = `
+    SELECT p.*, a.text AS asset_name, s.shift_name
+      FROM "tblProductionData" p
+      JOIN "tblAssets" a ON a.asset_id = p.asset_id
+      LEFT JOIN "tblShifts" s ON s.shift_id = p.shift_id
+     WHERE 1=1`;
+  if (orgId) {
+    params.push(orgId);
+    sql += ` AND p.org_id = $${params.length}`;
+  }
+  if (assetId) {
+    params.push(assetId);
+    sql += ` AND p.asset_id = $${params.length}`;
+  }
+  if (shiftId) {
+    params.push(shiftId);
+    sql += ` AND p.shift_id = $${params.length}`;
+  }
+  if (from) {
+    params.push(from);
+    sql += ` AND p.prod_date >= $${params.length}::date`;
+  }
+  if (to) {
+    params.push(to);
+    sql += ` AND p.prod_date <= $${params.length}::date`;
+  }
+  sql += ` ORDER BY p.prod_date DESC, a.text ASC`;
+  const { rows } = await getDb().query(sql, params);
+  return rows;
+};
+
+exports.upsertProductionData = async (payload) => {
+  await ensure();
+  const {
+    asset_id, prod_date, shift_id, ideal_cycle_time, target_prod, actual_prod, defective_prod, org_id, user_id, pd_id,
+  } = payload;
+
+  if (pd_id) {
+    await getDb().query(
+      `UPDATE "tblProductionData" SET
+         asset_id = COALESCE($2, asset_id),
+         prod_date = COALESCE($3::date, prod_date),
+         shift_id = COALESCE($4, shift_id),
+         ideal_cycle_time = COALESCE($5, ideal_cycle_time),
+         target_prod = COALESCE($6, target_prod),
+         actual_prod = COALESCE($7, actual_prod),
+         defective_prod = COALESCE($8, defective_prod),
+         changed_by = $9, changed_on = NOW()
+       WHERE pd_id = $1`,
+      [pd_id, asset_id, prod_date, shift_id, ideal_cycle_time, target_prod, actual_prod, defective_prod, user_id],
+    );
+    const { rows } = await getDb().query(`SELECT * FROM "tblProductionData" WHERE pd_id = $1`, [pd_id]);
+    return rows[0];
+  }
+
+  const existing = await getDb().query(
+    `SELECT pd_id FROM "tblProductionData"
+      WHERE asset_id = $1 AND prod_date = $2::date
+        AND COALESCE(shift_id,'') = COALESCE($3,'')`,
+    [asset_id, prod_date, shift_id || null],
+  );
+  if (existing.rows[0]) {
+    return exports.upsertProductionData({ ...payload, pd_id: existing.rows[0].pd_id });
+  }
+
+  const id = await generateCustomId('production_data', 3);
+  await getDb().query(
+    `INSERT INTO "tblProductionData"
+       (pd_id, asset_id, prod_date, shift_id, ideal_cycle_time, target_prod, actual_prod, defective_prod,
+        org_id, created_by, created_on, changed_by, changed_on)
+     VALUES ($1,$2,$3::date,$4,$5,$6,$7,$8,$9,$10,NOW(),$10,NOW())`,
+    [
+      id, asset_id, prod_date, shift_id || null, ideal_cycle_time, target_prod, actual_prod,
+      defective_prod ?? 0, org_id, user_id,
+    ],
+  );
+  const { rows } = await getDb().query(`SELECT * FROM "tblProductionData" WHERE pd_id = $1`, [id]);
+  return rows[0];
+};
+
+exports.deleteProductionData = async (pdId, orgId) => {
+  await ensure();
+  await getDb().query(
+    `DELETE FROM "tblProductionData" WHERE pd_id = $1 AND ($2::text IS NULL OR org_id = $2)`,
+    [pdId, orgId || null],
+  );
+  return { pd_id: pdId, deleted: true };
+};
+
+/* -------------------- Reports -------------------- */
+async function loadBreaks(orgId, assetIds, fromTs, toTs) {
+  if (!assetIds.length) return [];
+  const params = [assetIds, fromTs, toTs];
+  let sql = `
+    SELECT * FROM "tblMachAvail"
+     WHERE asset_id = ANY($1::text[])
+       AND break_end >= $2::timestamp
+       AND break_start <= $3::timestamp`;
+  if (orgId) {
+    params.push(orgId);
+    sql += ` AND org_id = $${params.length}`;
+  }
+  const { rows } = await getDb().query(sql, params);
+  return rows;
+}
+
+exports.dayWiseReport = async ({ orgId, from, to, assetId, lineId } = {}) => {
+  await ensure();
+  const assets = await resolveAssets({ orgId, assetId, lineId });
+  const assetIds = assets.map((a) => a.asset_id);
+  const fromDate = from || new Date().toISOString().slice(0, 10);
+  const toDate = to || fromDate;
+
+  const shifts = await exports.listShifts(orgId);
+  const plannedPerDay = shifts.length
+    ? shifts.reduce((sum, s) => sum + oee.shiftDurationMinutes(s.shift_start_time, s.shift_end_time), 0)
+    : 8 * 60;
+
+  // Use local calendar bounds — toISOString() shifts IST evenings out of the query window
+  const dayStart = `${fromDate} 00:00:00`;
+  const endBound = new Date(`${toDate}T00:00:00`);
+  endBound.setDate(endBound.getDate() + 1);
+  const dayEndExclusive = formatLocalSqlTimestamp(endBound);
+  const breaks = await loadBreaks(orgId, assetIds, dayStart, dayEndExclusive);
+
+  const days = [];
+  const cursor = new Date(`${fromDate}T00:00:00`);
+  const last = new Date(`${toDate}T00:00:00`);
+  while (cursor <= last) {
+    const y = cursor.getFullYear();
+    const m = String(cursor.getMonth() + 1).padStart(2, '0');
+    const d = String(cursor.getDate()).padStart(2, '0');
+    const dateStr = `${y}-${m}-${d}`;
+    const win = oee.dayWindow(dateStr);
+
+    const perAsset = assets.map((asset) => {
+      const assetBreaks = breaks.filter((b) => b.asset_id === asset.asset_id);
+      const downtime = oee.downtimeMinutesInWindow(assetBreaks, win.start, win.end);
+      const availability = oee.availabilityPercent(plannedPerDay, downtime);
+      return {
+        asset_id: asset.asset_id,
+        asset_name: asset.asset_name,
+        planned_minutes: oee.round2(plannedPerDay),
+        downtime_minutes: oee.round2(downtime),
+        available_minutes: oee.round2(Math.max(0, plannedPerDay - downtime)),
+        availability: oee.round2(availability),
+      };
+    });
+
+    const avgAvail = perAsset.length
+      ? perAsset.reduce((s, r) => s + r.availability, 0) / perAsset.length
+      : 0;
+
+    days.push({
+      date: dateStr,
+      planned_minutes: oee.round2(plannedPerDay),
+      daywise_availability: oee.round2(avgAvail),
+      assets: perAsset,
+    });
+    cursor.setDate(cursor.getDate() + 1);
+  }
+
+  return { from: fromDate, to: toDate, planned_minutes_per_day: plannedPerDay, rows: days };
+};
+
+exports.shiftWiseReport = async ({ orgId, date, assetId, lineId } = {}) => {
+  await ensure();
+  const assets = await resolveAssets({ orgId, assetId, lineId });
+  const assetIds = assets.map((a) => a.asset_id);
+  const prodDate = date || new Date().toISOString().slice(0, 10);
+  const shifts = await exports.listShifts(orgId);
+
+  const windows = shifts.map((s) => ({
+    shift: s,
+    window: oee.shiftWindowOnDate(prodDate, s.shift_start_time, s.shift_end_time),
+    planned: oee.shiftDurationMinutes(s.shift_start_time, s.shift_end_time),
+  })).filter((w) => w.window);
+
+  let minStart = null;
+  let maxEnd = null;
+  for (const w of windows) {
+    if (!minStart || w.window.start < minStart) minStart = w.window.start;
+    if (!maxEnd || w.window.end > maxEnd) maxEnd = w.window.end;
+  }
+  const breaks = minStart && maxEnd
+    ? await loadBreaks(
+      orgId,
+      assetIds,
+      formatLocalSqlTimestamp(minStart),
+      formatLocalSqlTimestamp(maxEnd),
+    )
+    : [];
+
+  const rows = windows.map(({ shift, window, planned }) => {
+    const perAsset = assets.map((asset) => {
+      const assetBreaks = breaks.filter((b) => b.asset_id === asset.asset_id);
+      const downtime = oee.downtimeMinutesInWindow(assetBreaks, window.start, window.end);
+      const availability = oee.availabilityPercent(planned, downtime);
+      return {
+        asset_id: asset.asset_id,
+        asset_name: asset.asset_name,
+        planned_minutes: oee.round2(planned),
+        downtime_minutes: oee.round2(downtime),
+        available_minutes: oee.round2(Math.max(0, planned - downtime)),
+        availability: oee.round2(availability),
+      };
+    });
+    const avgAvail = perAsset.length
+      ? perAsset.reduce((s, r) => s + r.availability, 0) / perAsset.length
+      : 0;
+    return {
+      shift_id: shift.shift_id,
+      shift_name: shift.shift_name,
+      shift_start_time: shift.shift_start_time,
+      shift_end_time: shift.shift_end_time,
+      planned_minutes: oee.round2(planned),
+      shiftwise_availability: oee.round2(avgAvail),
+      assets: perAsset,
+    };
+  });
+
+  return { date: prodDate, rows };
+};
+
+async function resolveAssets({ orgId, assetId, lineId }) {
+  if (assetId) {
+    const { rows } = await getDb().query(
+      `SELECT asset_id, text AS asset_name FROM "tblAssets" WHERE asset_id = $1`,
+      [assetId],
+    );
+    return rows;
+  }
+  if (lineId) {
+    return exports.listLineAssets(lineId, orgId);
+  }
+  const params = [];
+  let sql = `
+    SELECT DISTINCT a.asset_id, a.text AS asset_name
+      FROM "tblProductionLineAsset" pla
+      JOIN "tblAssets" a ON a.asset_id = pla.asset_id
+      JOIN "tblProductionLine" l ON l.line_id = pla.line_id AND COALESCE(l.int_status,1)=1
+     WHERE 1=1`;
+  if (orgId) {
+    params.push(orgId);
+    sql += ` AND pla.org_id = $${params.length}`;
+  }
+  sql += ` ORDER BY a.text ASC`;
+  const { rows } = await getDb().query(sql, params);
+  return rows;
+}
+
+/* -------------------- Dashboard -------------------- */
+exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
+  await ensure();
+  const prodDate = date || new Date().toISOString().slice(0, 10);
+  const lines = lineId
+    ? [await exports.getLine(lineId, orgId)].filter(Boolean)
+    : await exports.listLines(orgId);
+
+  const shifts = await exports.listShifts(orgId);
+  const shift = shiftId
+    ? shifts.find((s) => s.shift_id === shiftId) || shifts[0]
+    : shifts[0];
+  const planned = shift
+    ? oee.shiftDurationMinutes(shift.shift_start_time, shift.shift_end_time)
+    : 8 * 60;
+  const window = shift
+    ? oee.shiftWindowOnDate(prodDate, shift.shift_start_time, shift.shift_end_time)
+    : oee.dayWindow(prodDate);
+
+  const allAssetIds = [];
+  for (const line of lines) {
+    const assets = line.assets || (await exports.listLineAssets(line.line_id, orgId));
+    line.assets = assets;
+    assets.forEach((a) => allAssetIds.push(a.asset_id));
+  }
+
+  const breaks = window
+    ? await loadBreaks(
+      orgId,
+      [...new Set(allAssetIds)],
+      formatLocalSqlTimestamp(window.start),
+      formatLocalSqlTimestamp(window.end),
+    )
+    : [];
+
+  const prodData = await exports.listProductionData({
+    orgId,
+    from: prodDate,
+    to: prodDate,
+    shiftId: shift?.shift_id,
+  });
+  const prodByAsset = new Map(prodData.map((p) => [p.asset_id, p]));
+
+  // CBM / OPC alerts
+  let topAlerts = [];
+  let metByAsset = new Set();
+  let opcConnected = false;
+  let tagTrends = [];
+  let oee12h = [];
+
+  try {
+    const servers = await getDb().query(
+      `SELECT server_id, server_name, last_seen,
+              (last_seen IS NOT NULL AND last_seen > NOW() - INTERVAL '5 minutes') AS is_fresh
+         FROM "tblOpcServers"
+        WHERE ($1::text IS NULL OR org_id = $1) AND COALESCE(int_status,1)=1
+        ORDER BY last_seen DESC NULLS LAST LIMIT 5`,
+      [orgId || null],
+    );
+    // Use DB clock for freshness — avoids Node vs Postgres timezone skew on timestamp columns
+    opcConnected = servers.rows.some((s) => s.is_fresh);
+
+    if (allAssetIds.length) {
+      const cbm = await getDb().query(
+        `SELECT c.cbm_id, c.asset_id, c.is_met, c.last_value, c.last_evaluated_on, c.last_triggered_on,
+                c.operator, c.value1, c.value2, c.condition,
+                ct.tag_full_path, a.text AS asset_name
+           FROM "tblCbm" c
+           LEFT JOIN "tblCompTags" ct ON ct.ct_id = c.ct_id
+           LEFT JOIN "tblAssets" a ON a.asset_id = c.asset_id
+          WHERE c.asset_id = ANY($1::text[])
+            AND COALESCE(c.int_status,1)=1
+          ORDER BY c.is_met DESC NULLS LAST, c.last_evaluated_on DESC NULLS LAST
+          LIMIT 50`,
+        [[...new Set(allAssetIds)]],
+      );
+      topAlerts = cbm.rows
+        .filter((r) => r.is_met || r.last_value != null)
+        .slice(0, 5)
+        .map((r) => ({
+          cbm_id: r.cbm_id,
+          asset_id: r.asset_id,
+          asset_name: r.asset_name,
+          tag_full_path: r.tag_full_path,
+          value: r.last_value,
+          operator: r.operator,
+          value1: r.value1,
+          condition: r.condition,
+          is_met: !!r.is_met,
+          severity: r.is_met ? 'alert' : 'ok',
+          evaluated_on: r.last_evaluated_on,
+        }));
+      metByAsset = new Set(cbm.rows.filter((r) => r.is_met).map((r) => r.asset_id));
+
+      try {
+        const logs = await getDb().query(
+          `SELECT recorded_on, tag_full_path, value, asset_id
+             FROM "tblCbmReadingLog"
+            WHERE asset_id = ANY($1::text[])
+              AND recorded_on >= NOW() - INTERVAL '12 hours'
+            ORDER BY recorded_on ASC
+            LIMIT 2000`,
+          [[...new Set(allAssetIds)]],
+        );
+        tagTrends = logs.rows;
+      } catch (_) {
+        tagTrends = [];
+      }
+    }
+  } catch (_) {
+    /* OPC tables may be missing in some tenants */
+  }
+
+  const linePayloads = [];
+  const machineOeeSamples = [];
+  let sumA = 0;
+  let sumP = 0;
+  let sumQ = 0;
+  let sumOee = 0;
+  let metricCount = 0;
+  let totalActual = 0;
+  let totalTarget = 0;
+  let totalDefective = 0;
+  let cycleSum = 0;
+  let cycleN = 0;
+
+  for (const line of lines) {
+    const machines = [];
+    let alertCount = 0;
+    let lineOeeSum = 0;
+    let lineN = 0;
+    let lineActual = 0;
+    let lineTarget = 0;
+    let lineDefective = 0;
+    let lineAvailSum = 0;
+    let linePerfSum = 0;
+    let lineQualSum = 0;
+    let lineWithProd = 0;
+
+    for (const asset of line.assets || []) {
+      const assetBreaks = breaks.filter((b) => b.asset_id === asset.asset_id);
+      const downtime = window
+        ? oee.downtimeMinutesInWindow(assetBreaks, window.start, window.end)
+        : 0;
+      const pd = prodByAsset.get(asset.asset_id) || {};
+      const bundle = oee.computeOeeBundle({
+        plannedMinutes: planned,
+        downtimeMinutes: downtime,
+        idealCycleTime: pd.ideal_cycle_time,
+        actualProd: pd.actual_prod,
+        defectiveProd: pd.defective_prod,
+      });
+      const isAlert = metByAsset.has(asset.asset_id);
+      if (isAlert) alertCount += 1;
+      const actualN = Number(pd.actual_prod) || 0;
+      const targetN = Number(pd.target_prod) || 0;
+      const defectiveN = Number(pd.defective_prod) || 0;
+      machines.push({
+        asset_id: asset.asset_id,
+        asset_name: asset.asset_name || asset.asset_id,
+        asset_type_name: asset.asset_type_name,
+        status: isAlert ? 'Alert' : 'Running',
+        actual_prod: actualN,
+        target_prod: targetN,
+        defective_prod: defectiveN,
+        ...bundle,
+      });
+      if (machineOeeSamples.length < 4) {
+        machineOeeSamples.push({
+          asset_id: asset.asset_id,
+          asset_name: asset.asset_name || asset.asset_id,
+          ...bundle,
+        });
+      }
+      lineOeeSum += bundle.oee;
+      lineN += 1;
+      lineAvailSum += bundle.availability;
+      linePerfSum += bundle.performance;
+      lineQualSum += bundle.quality;
+      lineActual += actualN;
+      lineTarget += targetN;
+      lineDefective += defectiveN;
+      if (pd.actual_prod != null || pd.target_prod != null) lineWithProd += 1;
+      sumA += bundle.availability;
+      sumP += bundle.performance;
+      sumQ += bundle.quality;
+      sumOee += bundle.oee;
+      metricCount += 1;
+      totalActual += actualN;
+      totalTarget += targetN;
+      totalDefective += defectiveN;
+      if (pd.ideal_cycle_time != null) {
+        cycleSum += Number(pd.ideal_cycle_time) || 0;
+        cycleN += 1;
+      }
+    }
+
+    const good = Math.max(0, lineActual - lineDefective);
+    linePayloads.push({
+      line_id: line.line_id,
+      line_name: line.line_name,
+      description: line.description,
+      line_oee: lineN ? oee.round2(lineOeeSum / lineN) : 0,
+      alert_count: alertCount,
+      status: alertCount > 0 ? 'Alert' : 'Normal',
+      machine_count: machines.length,
+      machines,
+      production: {
+        actual: oee.round2(lineActual),
+        target: oee.round2(lineTarget),
+        defective: oee.round2(lineDefective),
+        good: oee.round2(good),
+        achievement_pct: lineTarget > 0 ? oee.round2((lineActual / lineTarget) * 100) : 0,
+        scrap_rate: lineActual > 0 ? oee.round2((lineDefective / lineActual) * 100) : 0,
+        quality_pct: lineActual > 0 ? oee.round2((good / lineActual) * 100) : 0,
+        machines_with_data: lineWithProd,
+        availability: lineN ? oee.round2(lineAvailSum / lineN) : 0,
+        performance: lineN ? oee.round2(linePerfSum / lineN) : 0,
+        quality: lineN ? oee.round2(lineQualSum / lineN) : 0,
+      },
+    });
+  }
+
+  // Rolling 12h availability — load breaks for the last 12 hours (independent of shift filter)
+  const rollingEnd = new Date();
+  const rollingStart = new Date(rollingEnd.getTime() - 12 * 60 * 60 * 1000);
+  let rollingBreaks = [];
+  try {
+    rollingBreaks = allAssetIds.length
+      ? await loadBreaks(
+        orgId,
+        [...new Set(allAssetIds)],
+        formatLocalSqlTimestamp(rollingStart),
+        formatLocalSqlTimestamp(rollingEnd),
+      )
+      : [];
+  } catch (_) {
+    rollingBreaks = [];
+  }
+
+  for (let i = 11; i >= 0; i -= 1) {
+    const end = new Date();
+    end.setMinutes(0, 0, 0);
+    end.setHours(end.getHours() - i + 1);
+    const start = new Date(end);
+    start.setHours(start.getHours() - 1);
+    const machineCount = Math.max(allAssetIds.length, 1);
+    // Average downtime across machines in this hour (capped at 60 min each)
+    let downSum = 0;
+    for (const assetId of [...new Set(allAssetIds)]) {
+      const assetBreaks = rollingBreaks.filter((b) => b.asset_id === assetId);
+      downSum += Math.min(60, oee.downtimeMinutesInWindow(assetBreaks, start, end));
+    }
+    const avgDown = downSum / machineCount;
+    const avail = oee.availabilityPercent(60, avgDown);
+    oee12h.push({
+      hour: start.toISOString(),
+      label: `${String(start.getHours()).padStart(2, '0')}:00`,
+      oee: oee.round2(avail),
+      downtime_minutes: oee.round2(avgDown),
+    });
+  }
+
+  const avg = (n) => (metricCount ? oee.round2(n / metricCount) : 0);
+  const fpy = totalActual > 0
+    ? oee.round2(((totalActual - totalDefective) / totalActual) * 100)
+    : 0;
+  const scrapRate = totalActual > 0
+    ? oee.round2((totalDefective / totalActual) * 100)
+    : 0;
+
+  return {
+    as_of: new Date().toISOString(),
+    date: prodDate,
+    shift: shift || null,
+    opc_connected: opcConnected,
+    summary: {
+      production_lines: linePayloads.length,
+      total_machines: allAssetIds.length,
+      monitored_tags: tagTrends.length ? new Set(tagTrends.map((t) => t.tag_full_path)).size : topAlerts.length,
+      overall_oee: avg(sumOee),
+      availability: avg(sumA),
+      performance: avg(sumP),
+      quality: avg(sumQ),
+    },
+    lines: linePayloads,
+    machine_oee: machineOeeSamples,
+    production_kpi: {
+      actual: totalActual,
+      target: totalTarget,
+      achievement_pct: totalTarget > 0 ? oee.round2((totalActual / totalTarget) * 100) : 0,
+      cycle_time_avg: cycleN ? oee.round2(cycleSum / cycleN) : null,
+      machine_availability: avg(sumA),
+      first_pass_yield: fpy,
+      scrap_rate: scrapRate,
+    },
+    top_alerts: topAlerts,
+    oee_12h: oee12h,
+    tag_trends: tagTrends.slice(-500),
+    line_oee_comparison: linePayloads.map((l) => ({
+      line_id: l.line_id,
+      line_name: l.line_name,
+      oee: l.line_oee,
+      availability: l.production?.availability ?? 0,
+      performance: l.production?.performance ?? 0,
+      quality: l.production?.quality ?? 0,
+    })),
+    line_production_summary: linePayloads.map((l) => ({
+      line_id: l.line_id,
+      line_name: l.line_name,
+      status: l.status,
+      machine_count: l.machine_count,
+      alert_count: l.alert_count,
+      line_oee: l.line_oee,
+      ...(l.production || {}),
+    })),
+  };
+};

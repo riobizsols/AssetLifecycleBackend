@@ -1222,22 +1222,26 @@ const getApprovalDetailByWfamshIdController = async (req, res) => {
     const { wfamshId } = req.params;
     const { orgId } = resolveApprovalScope(req);
 
-    // Log API called
-    await logApiCall({
-      operation: 'Get Approval Detail By WfamshId',
-      method: req.method,
-      url: req.originalUrl,
-      requestData: { wfamsh_id: wfamshId, org_id: orgId },
-      userId
-    });
-
-    if (!wfamshId || wfamshId.trim() === '') {
-      await logMissingRequiredFields({
+    // Fire-and-forget — never block the approval screen on event logging
+    Promise.resolve(
+      logApiCall({
         operation: 'Get Approval Detail By WfamshId',
-        missingFields: ['wfamshId'],
-        userId,
-        duration: Date.now() - startTime
-      });
+        method: req.method,
+        url: req.originalUrl,
+        requestData: { wfamsh_id: wfamshId, org_id: orgId },
+        userId
+      })
+    ).catch(() => {});
+
+    if (!wfamshId || typeof wfamshId !== 'string' || wfamshId.trim().length === 0) {
+      Promise.resolve(
+        logMissingRequiredFields({
+          operation: 'Get Approval Detail By WfamshId',
+          missingFields: ['wfamshId'],
+          userId,
+          duration: Date.now() - startTime
+        })
+      ).catch(() => {});
       
       return res.status(400).json({
         success: false,
@@ -1245,30 +1249,21 @@ const getApprovalDetailByWfamshIdController = async (req, res) => {
       });
     }
 
-    // Validate that wfamshId is not empty and is a valid string
-    if (typeof wfamshId !== 'string' || wfamshId.trim().length === 0) {
-      await logMissingRequiredFields({
-        operation: 'Get Approval Detail By WfamshId',
-        missingFields: ['valid_wfamshId'],
-        userId,
-        duration: Date.now() - startTime
-      });
-      
-      return res.status(400).json({
-        success: false,
-        message: 'WFAMSH ID must be a valid string'
-      });
-    }
-
-    const approvalDetail = await getApprovalDetailByWfamshId(wfamshId, orgId);
+    // Detail + branch id in parallel (branch access needs the id only)
+    const [approvalDetail, wfamshBranchId] = await Promise.all([
+      getApprovalDetailByWfamshId(wfamshId, orgId),
+      getMaintenanceAssetBranchId(wfamshId),
+    ]);
 
     if (!approvalDetail) {
-      await logApprovalNotFound({
-        assetId: wfamshId,
-        orgId,
-        userId,
-        duration: Date.now() - startTime
-      });
+      Promise.resolve(
+        logApprovalNotFound({
+          assetId: wfamshId,
+          orgId,
+          userId,
+          duration: Date.now() - startTime
+        })
+      ).catch(() => {});
       
       return res.status(404).json({
         success: false,
@@ -1318,16 +1313,6 @@ const getApprovalDetailByWfamshIdController = async (req, res) => {
       groupAssets: approvalDetail.groupAssets || [] // All assets in the group
     };
 
-    // Log success
-    await logOperationSuccess({
-      operation: 'Get Approval Detail By WfamshId',
-      requestData: { wfamsh_id: wfamshId, org_id: orgId },
-      responseData: { wfamsd_id: formattedDetail.wfamsdId, asset_id: formattedDetail.assetId },
-      duration: Date.now() - startTime,
-      userId
-    });
-
-    const wfamshBranchId = await getMaintenanceAssetBranchId(wfamshId);
     const wfamshBranchAccess = applyWorkflowActAccess(
       await getApprovalBranchAccessForRequest(req, wfamshBranchId),
       formattedDetail.headerStatus,
@@ -1339,17 +1324,28 @@ const getApprovalDetailByWfamshIdController = async (req, res) => {
       message: 'Approval detail fetched successfully'
     });
 
+    Promise.resolve(
+      logOperationSuccess({
+        operation: 'Get Approval Detail By WfamshId',
+        requestData: { wfamsh_id: wfamshId, org_id: orgId },
+        responseData: { wfamsd_id: formattedDetail.wfamsdId, asset_id: formattedDetail.assetId },
+        duration: Date.now() - startTime,
+        userId
+      })
+    ).catch(() => {});
+
   } catch (error) {
     console.error('Error in getApprovalDetailByWfamshId controller:', error);
     
-    // Log error
-    await logDataRetrievalError({
-      operation: 'Get Approval Detail By WfamshId',
-      params: { wfamsh_id: req.params.wfamshId, org_id: req.query.orgId },
-      error,
-      userId,
-      duration: Date.now() - startTime
-    });
+    Promise.resolve(
+      logDataRetrievalError({
+        operation: 'Get Approval Detail By WfamshId',
+        params: { wfamsh_id: req.params.wfamshId, org_id: req.query.orgId },
+        error,
+        userId,
+        duration: Date.now() - startTime
+      })
+    ).catch(() => {});
     
     res.status(500).json({
       success: false,

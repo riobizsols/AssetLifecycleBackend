@@ -98,6 +98,12 @@ const defaultPrefixes = {
     'opc_server': 'OPS',
     'comp_tag': 'CT',
     'cbm': 'CBM',
+    // Production / OEE
+    'shift': 'SHF',
+    'production_line': 'PLINE',
+    'production_line_asset': 'PLA',
+    'mach_avail': 'MAV',
+    'production_data': 'PD',
 };
 
 /**
@@ -274,6 +280,11 @@ async function generateCustomIdWithDb(dbPool, tableKey, padLength = 3) {
         'opc_server': 'tblOpcServers',
         'comp_tag': 'tblCompTags',
         'cbm': 'tblCbm',
+        'shift': 'tblShifts',
+        'production_line': 'tblProductionLine',
+        'production_line_asset': 'tblProductionLineAsset',
+        'mach_avail': 'tblMachAvail',
+        'production_data': 'tblProductionData',
     };
 
     const columnMap = {
@@ -375,6 +386,11 @@ async function generateCustomIdWithDb(dbPool, tableKey, padLength = 3) {
         'opc_server': 'server_id',
         'comp_tag': 'ct_id',
         'cbm': 'cbm_id',
+        'shift': 'shift_id',
+        'production_line': 'line_id',
+        'production_line_asset': 'pla_id',
+        'mach_avail': 'machaval_id',
+        'production_data': 'pd_id',
     };
 
     const targetTable = tableMap[tableKey] || tableMap[sequenceKey];
