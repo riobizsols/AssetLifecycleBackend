@@ -23,6 +23,33 @@ function formatLocalSqlTimestamp(value) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+/** Local calendar date YYYY-MM-DD (avoid UTC toISOString day skew). */
+function localDateISO(value = new Date()) {
+  const d = value instanceof Date ? value : new Date(value);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+/**
+ * Pick the best production row for an asset on the dashboard date.
+ * Prefer exact shift match, then unassigned (null) shift — never another shift's counts.
+ */
+function pickProductionRow(rowsForAsset, selectedShiftId) {
+  if (!rowsForAsset?.length) return null;
+  if (selectedShiftId) {
+    const exact = rowsForAsset.find((p) => p.shift_id === selectedShiftId);
+    if (exact) return exact;
+    const unassigned = rowsForAsset.find((p) => !p.shift_id);
+    if (unassigned) return unassigned;
+    return null;
+  }
+  return rowsForAsset[0];
+}
+
+function hasProductionCounts(pd) {
+  return pd && (pd.actual_prod != null || pd.ideal_cycle_time != null);
+}
+
 /* -------------------- Shifts -------------------- */
 exports.listShifts = async (orgId) => {
   await ensure();
@@ -521,7 +548,7 @@ async function resolveAssets({ orgId, assetId, lineId }) {
 /* -------------------- Dashboard -------------------- */
 exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
   await ensure();
-  const prodDate = date || new Date().toISOString().slice(0, 10);
+  const prodDate = date || localDateISO();
   const lines = lineId
     ? [await exports.getLine(lineId, orgId)].filter(Boolean)
     : await exports.listLines(orgId);
@@ -553,13 +580,24 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
     )
     : [];
 
+  // Load all rows for the date (no shift filter). Match preferred shift per asset below
+  // so null-shift Data Entry rows still feed Performance / Quality.
   const prodData = await exports.listProductionData({
     orgId,
     from: prodDate,
     to: prodDate,
-    shiftId: shift?.shift_id,
   });
-  const prodByAsset = new Map(prodData.map((p) => [p.asset_id, p]));
+  const prodRowsByAsset = new Map();
+  for (const p of prodData) {
+    if (!prodRowsByAsset.has(p.asset_id)) prodRowsByAsset.set(p.asset_id, []);
+    prodRowsByAsset.get(p.asset_id).push(p);
+  }
+  const selectedShiftId = shift?.shift_id || null;
+  const prodByAsset = new Map();
+  for (const [assetId, rows] of prodRowsByAsset) {
+    const picked = pickProductionRow(rows, selectedShiftId);
+    if (picked) prodByAsset.set(assetId, picked);
+  }
 
   // CBM / OPC alerts
   let topAlerts = [];
@@ -637,7 +675,8 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
   let sumP = 0;
   let sumQ = 0;
   let sumOee = 0;
-  let metricCount = 0;
+  let availCount = 0;
+  let pqCount = 0;
   let totalActual = 0;
   let totalTarget = 0;
   let totalDefective = 0;
@@ -649,6 +688,7 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
     let alertCount = 0;
     let lineOeeSum = 0;
     let lineN = 0;
+    let linePqN = 0;
     let lineActual = 0;
     let lineTarget = 0;
     let lineDefective = 0;
@@ -663,12 +703,13 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
         ? oee.downtimeMinutesInWindow(assetBreaks, window.start, window.end)
         : 0;
       const pd = prodByAsset.get(asset.asset_id) || {};
+      const withProd = hasProductionCounts(pd);
       const bundle = oee.computeOeeBundle({
         plannedMinutes: planned,
         downtimeMinutes: downtime,
-        idealCycleTime: pd.ideal_cycle_time,
-        actualProd: pd.actual_prod,
-        defectiveProd: pd.defective_prod,
+        idealCycleTime: withProd ? pd.ideal_cycle_time : null,
+        actualProd: withProd ? pd.actual_prod : null,
+        defectiveProd: withProd ? pd.defective_prod : null,
       });
       const isAlert = metByAsset.has(asset.asset_id);
       if (isAlert) alertCount += 1;
@@ -683,36 +724,43 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
         actual_prod: actualN,
         target_prod: targetN,
         defective_prod: defectiveN,
+        has_production_data: withProd,
         ...bundle,
       });
-      if (machineOeeSamples.length < 4) {
+      if (withProd && machineOeeSamples.length < 4) {
         machineOeeSamples.push({
           asset_id: asset.asset_id,
           asset_name: asset.asset_name || asset.asset_id,
           ...bundle,
         });
       }
-      lineOeeSum += bundle.oee;
       lineN += 1;
       lineAvailSum += bundle.availability;
-      linePerfSum += bundle.performance;
-      lineQualSum += bundle.quality;
       lineActual += actualN;
       lineTarget += targetN;
       lineDefective += defectiveN;
-      if (pd.actual_prod != null || pd.target_prod != null) lineWithProd += 1;
       sumA += bundle.availability;
-      sumP += bundle.performance;
-      sumQ += bundle.quality;
-      sumOee += bundle.oee;
-      metricCount += 1;
+      availCount += 1;
+
+      // Performance / Quality / OEE need production counts — do not dilute with empty machines.
+      if (withProd) {
+        lineOeeSum += bundle.oee;
+        linePerfSum += bundle.performance;
+        lineQualSum += bundle.quality;
+        linePqN += 1;
+        lineWithProd += 1;
+        sumP += bundle.performance;
+        sumQ += bundle.quality;
+        sumOee += bundle.oee;
+        pqCount += 1;
+        if (pd.ideal_cycle_time != null) {
+          cycleSum += Number(pd.ideal_cycle_time) || 0;
+          cycleN += 1;
+        }
+      }
       totalActual += actualN;
       totalTarget += targetN;
       totalDefective += defectiveN;
-      if (pd.ideal_cycle_time != null) {
-        cycleSum += Number(pd.ideal_cycle_time) || 0;
-        cycleN += 1;
-      }
     }
 
     const good = Math.max(0, lineActual - lineDefective);
@@ -720,7 +768,7 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
       line_id: line.line_id,
       line_name: line.line_name,
       description: line.description,
-      line_oee: lineN ? oee.round2(lineOeeSum / lineN) : 0,
+      line_oee: linePqN ? oee.round2(lineOeeSum / linePqN) : 0,
       alert_count: alertCount,
       status: alertCount > 0 ? 'Alert' : 'Normal',
       machine_count: machines.length,
@@ -735,8 +783,8 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
         quality_pct: lineActual > 0 ? oee.round2((good / lineActual) * 100) : 0,
         machines_with_data: lineWithProd,
         availability: lineN ? oee.round2(lineAvailSum / lineN) : 0,
-        performance: lineN ? oee.round2(linePerfSum / lineN) : 0,
-        quality: lineN ? oee.round2(lineQualSum / lineN) : 0,
+        performance: linePqN ? oee.round2(linePerfSum / linePqN) : 0,
+        quality: linePqN ? oee.round2(lineQualSum / linePqN) : 0,
       },
     });
   }
@@ -781,7 +829,8 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
     });
   }
 
-  const avg = (n) => (metricCount ? oee.round2(n / metricCount) : 0);
+  const avgAvail = (n) => (availCount ? oee.round2(n / availCount) : 0);
+  const avgPq = (n) => (pqCount ? oee.round2(n / pqCount) : 0);
   const fpy = totalActual > 0
     ? oee.round2(((totalActual - totalDefective) / totalActual) * 100)
     : 0;
@@ -797,11 +846,12 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
     summary: {
       production_lines: linePayloads.length,
       total_machines: allAssetIds.length,
+      machines_with_production: pqCount,
       monitored_tags: tagTrends.length ? new Set(tagTrends.map((t) => t.tag_full_path)).size : topAlerts.length,
-      overall_oee: avg(sumOee),
-      availability: avg(sumA),
-      performance: avg(sumP),
-      quality: avg(sumQ),
+      overall_oee: avgPq(sumOee),
+      availability: avgAvail(sumA),
+      performance: avgPq(sumP),
+      quality: avgPq(sumQ),
     },
     lines: linePayloads,
     machine_oee: machineOeeSamples,
@@ -810,7 +860,7 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
       target: totalTarget,
       achievement_pct: totalTarget > 0 ? oee.round2((totalActual / totalTarget) * 100) : 0,
       cycle_time_avg: cycleN ? oee.round2(cycleSum / cycleN) : null,
-      machine_availability: avg(sumA),
+      machine_availability: avgAvail(sumA),
       first_pass_yield: fpy,
       scrap_rate: scrapRate,
     },
