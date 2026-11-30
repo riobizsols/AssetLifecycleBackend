@@ -32,7 +32,8 @@ function localDateISO(value = new Date()) {
 
 /**
  * Pick the best production row for an asset on the dashboard date.
- * Prefer exact shift match, then unassigned (null) shift — never another shift's counts.
+ * Prefer exact shift, then unassigned, then any row for that date
+ * (so P/Q still show when counts were saved under another shift).
  */
 function pickProductionRow(rowsForAsset, selectedShiftId) {
   if (!rowsForAsset?.length) return null;
@@ -41,7 +42,6 @@ function pickProductionRow(rowsForAsset, selectedShiftId) {
     if (exact) return exact;
     const unassigned = rowsForAsset.find((p) => !p.shift_id);
     if (unassigned) return unassigned;
-    return null;
   }
   return rowsForAsset[0];
 }
@@ -711,6 +711,13 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
         actualProd: withProd ? pd.actual_prod : null,
         defectiveProd: withProd ? pd.defective_prod : null,
       });
+      // Availability always from downtime; P/Q/OEE only when production counts exist.
+      const machineMetrics = {
+        ...bundle,
+        performance: withProd ? bundle.performance : null,
+        quality: withProd ? bundle.quality : null,
+        oee: withProd ? bundle.oee : null,
+      };
       const isAlert = metByAsset.has(asset.asset_id);
       if (isAlert) alertCount += 1;
       const actualN = Number(pd.actual_prod) || 0;
@@ -725,13 +732,13 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
         target_prod: targetN,
         defective_prod: defectiveN,
         has_production_data: withProd,
-        ...bundle,
+        ...machineMetrics,
       });
-      if (withProd && machineOeeSamples.length < 4) {
+      if (withProd && machineOeeSamples.length < 8) {
         machineOeeSamples.push({
           asset_id: asset.asset_id,
           asset_name: asset.asset_name || asset.asset_id,
-          ...bundle,
+          ...machineMetrics,
         });
       }
       lineN += 1;
@@ -789,15 +796,35 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
     });
   }
 
-  // Rolling 12h availability — load breaks for the last 12 hours (independent of shift filter)
-  const rollingEnd = new Date();
-  const rollingStart = new Date(rollingEnd.getTime() - 12 * 60 * 60 * 1000);
+  // Rolling availability — for "today" use last 12 wall-clock hours;
+  // for a historical dashboard date cover that full calendar day (12×2h buckets)
+  // so morning downtime (Hydraulic Press / Furnace) is not dropped.
+  const todayStr = localDateISO();
+  const uniqueAssetIds = [...new Set(allAssetIds)];
+  const isHistorical = prodDate < todayStr;
+  let rollingStart;
+  let rollingEnd;
+  let bucketMs;
+  let bucketPlanned;
+  if (isHistorical) {
+    const [y, mo, d] = String(prodDate).split('-').map(Number);
+    rollingStart = new Date(y, mo - 1, d, 0, 0, 0, 0);
+    rollingEnd = new Date(y, mo - 1, d + 1, 0, 0, 0, 0);
+    bucketMs = 2 * 60 * 60 * 1000;
+    bucketPlanned = 120;
+  } else {
+    rollingEnd = new Date();
+    rollingStart = new Date(rollingEnd.getTime() - 12 * 60 * 60 * 1000);
+    bucketMs = 60 * 60 * 1000;
+    bucketPlanned = 60;
+  }
+
   let rollingBreaks = [];
   try {
-    rollingBreaks = allAssetIds.length
+    rollingBreaks = uniqueAssetIds.length
       ? await loadBreaks(
         orgId,
-        [...new Set(allAssetIds)],
+        uniqueAssetIds,
         formatLocalSqlTimestamp(rollingStart),
         formatLocalSqlTimestamp(rollingEnd),
       )
@@ -806,25 +833,35 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
     rollingBreaks = [];
   }
 
-  for (let i = 11; i >= 0; i -= 1) {
-    const end = new Date();
-    end.setMinutes(0, 0, 0);
-    end.setHours(end.getHours() - i + 1);
-    const start = new Date(end);
-    start.setHours(start.getHours() - 1);
-    const machineCount = Math.max(allAssetIds.length, 1);
-    // Average downtime across machines in this hour (capped at 60 min each)
+  for (let i = 0; i < 12; i += 1) {
+    let bucketStart;
+    let bucketEnd;
+    if (isHistorical) {
+      bucketStart = new Date(rollingStart.getTime() + i * bucketMs);
+      bucketEnd = new Date(bucketStart.getTime() + bucketMs);
+    } else {
+      bucketEnd = new Date(rollingEnd);
+      bucketEnd.setMinutes(0, 0, 0);
+      bucketEnd.setSeconds(0, 0);
+      bucketEnd.setHours(bucketEnd.getHours() - (11 - i) + 1);
+      bucketStart = new Date(bucketEnd.getTime() - bucketMs);
+    }
+    const machineCount = Math.max(uniqueAssetIds.length, 1);
     let downSum = 0;
-    for (const assetId of [...new Set(allAssetIds)]) {
+    for (const assetId of uniqueAssetIds) {
       const assetBreaks = rollingBreaks.filter((b) => b.asset_id === assetId);
-      downSum += Math.min(60, oee.downtimeMinutesInWindow(assetBreaks, start, end));
+      downSum += Math.min(
+        bucketPlanned,
+        oee.downtimeMinutesInWindow(assetBreaks, bucketStart, bucketEnd),
+      );
     }
     const avgDown = downSum / machineCount;
-    const avail = oee.availabilityPercent(60, avgDown);
+    const avail = oee.availabilityPercent(bucketPlanned, avgDown);
     oee12h.push({
-      hour: start.toISOString(),
-      label: `${String(start.getHours()).padStart(2, '0')}:00`,
+      hour: bucketStart.toISOString(),
+      label: `${String(bucketStart.getHours()).padStart(2, '0')}:00`,
       oee: oee.round2(avail),
+      availability: oee.round2(avail),
       downtime_minutes: oee.round2(avgDown),
     });
   }
