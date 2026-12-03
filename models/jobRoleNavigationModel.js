@@ -29,6 +29,7 @@ const getAllNavigationEntries = async (org_id) => {
         LEFT JOIN "tblJobRoles" jr ON jrn.job_role_id = jr.job_role_id AND jrn.org_id = jr.org_id
         LEFT JOIN "tblApps" ai ON jrn.app_id = ai.app_id
         WHERE jrn.org_id = $1
+          AND COALESCE(jrn.int_status, 1) = 1
         ORDER BY jrn.job_role_id, jrn.sequence
     `;
     
@@ -209,14 +210,25 @@ const bulkCreateNavigationEntries = async (entries, org_id) => {
 };
 
 /**
- * Delete navigation entries by ID
+ * Soft-delete navigation entries by ID (and their children).
+ * Hard delete was resurrecting Utilities/Consumables via ensure*Nav on sidebar load.
  */
 const deleteNavigationEntries = async (nav_ids, org_id) => {
     const dbPool = getDb();
+    if (!Array.isArray(nav_ids) || !nav_ids.length) return 0;
 
     const result = await dbPool.query(
-        `DELETE FROM "tblJobRoleNav" WHERE org_id = $1 AND job_role_nav_id = ANY($2)`,
-        [org_id, nav_ids]
+        `
+          UPDATE "tblJobRoleNav"
+             SET int_status = 0
+           WHERE org_id = $1
+             AND (
+               job_role_nav_id = ANY($2::text[])
+               OR parent_id = ANY($2::text[])
+             )
+             AND COALESCE(int_status, 1) <> 0
+        `,
+        [org_id, nav_ids],
     );
     return result.rowCount;
 };

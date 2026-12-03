@@ -52,6 +52,24 @@ async function findTargetRoles(client) {
 }
 
 async function findOrCreateUtilityGroup(client, { job_role_id, mob_desk, orgId }) {
+  // Admin soft-removed this group — do not resurrect it on sidebar load.
+  const disabled = await client.query(
+    `
+      SELECT job_role_nav_id
+      FROM "tblJobRoleNav"
+      WHERE job_role_id = $1
+        AND COALESCE(mob_desk, 'D') = $2
+        AND COALESCE(is_group, false) = true
+        AND LOWER(TRIM(label)) = LOWER($3)
+        AND COALESCE(int_status, 1) = 0
+      LIMIT 1
+    `,
+    [job_role_id, mob_desk, UTILITY_GROUP_LABEL],
+  );
+  if (disabled.rows[0]?.job_role_nav_id) {
+    return null;
+  }
+
   const existing = await client.query(
     `
       SELECT job_role_nav_id
@@ -60,6 +78,7 @@ async function findOrCreateUtilityGroup(client, { job_role_id, mob_desk, orgId }
         AND COALESCE(mob_desk, 'D') = $2
         AND COALESCE(is_group, false) = true
         AND LOWER(TRIM(label)) = LOWER($3)
+        AND COALESCE(int_status, 1) = 1
       ORDER BY sequence NULLS LAST
       LIMIT 1
     `,
@@ -134,8 +153,10 @@ async function ensureUtilityNav(client, orgId, logLabel = 'UtilityNav') {
       );
       continue;
     }
+    if (!groupId) continue;
 
     for (const item of UTILITY_NAV_ITEMS) {
+      // Any row (including soft-deleted) means "already provisioned / intentionally removed".
       const exists = await client.query(
         `
           SELECT 1
@@ -200,13 +221,13 @@ async function ensureUtilityNav(client, orgId, logLabel = 'UtilityNav') {
     `,
   );
   for (const role of mobileRoles.rows) {
+    // Respect soft-delete: any prior M row (active or not) blocks re-insert.
     const exists = await client.query(
       `
         SELECT 1 FROM "tblJobRoleNav"
         WHERE job_role_id = $1
           AND app_id = 'UTILITYREADING'
           AND COALESCE(mob_desk, 'D') = 'M'
-          AND COALESCE(int_status, 1) = 1
         LIMIT 1
       `,
       [role.job_role_id],

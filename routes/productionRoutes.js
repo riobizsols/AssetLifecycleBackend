@@ -11,6 +11,7 @@ router.put('/shifts/:shiftId', ctrl.updateShift);
 router.delete('/shifts/:shiftId', ctrl.deleteShift);
 
 router.get('/lines', ctrl.listLines);
+router.get('/line-machines', ctrl.listProductionLineMachines);
 router.get('/lines/:lineId', ctrl.getLine);
 router.post('/lines', ctrl.createLine);
 router.put('/lines/:lineId', ctrl.updateLine);

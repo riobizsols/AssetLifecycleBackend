@@ -58,6 +58,10 @@ exports.deleteLine = withOrg(async (req, res, ctx) => {
   ok(res, await model.deleteLine(req.params.lineId, ctx.org_id));
 });
 
+exports.listProductionLineMachines = withOrg(async (req, res, ctx) => {
+  ok(res, await model.listProductionLineMachines(ctx.org_id));
+}, 500);
+
 /* Mach avail */
 exports.listMachAvail = withOrg(async (req, res, ctx) => {
   ok(res, await model.listMachAvail({

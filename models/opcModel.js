@@ -617,6 +617,7 @@ exports.listActiveRulesForPaths = async (serverId, orgId, paths) => {
   if (!paths.length) return [];
   const { rows } = await getDb().query(
     `SELECT r.cbm_id, r.asset_id, r.operator, r.value1, r.value2, r.action_type, r.is_met,
+            r.last_trigger_ref,
             ct.tag_full_path, t.tag_name, t.data_type, t.unit
        FROM "tblCbm" r
        JOIN "tblCompTags" ct ON ct.ct_id = r.ct_id
