@@ -51,6 +51,24 @@ async function findTargetRoles(client) {
 }
 
 async function findOrCreateGroup(client, { job_role_id, orgId }) {
+  // Admin soft-removed this group — do not resurrect it on sidebar load.
+  const disabled = await client.query(
+    `
+      SELECT job_role_nav_id
+      FROM "tblJobRoleNav"
+      WHERE job_role_id = $1
+        AND COALESCE(mob_desk, 'D') = 'D'
+        AND COALESCE(is_group, false) = true
+        AND LOWER(TRIM(label)) = LOWER($2)
+        AND COALESCE(int_status, 1) = 0
+      LIMIT 1
+    `,
+    [job_role_id, CONSUMABLES_GROUP_LABEL],
+  );
+  if (disabled.rows[0]?.job_role_nav_id) {
+    return null;
+  }
+
   const existing = await client.query(
     `
       SELECT job_role_nav_id
@@ -59,6 +77,7 @@ async function findOrCreateGroup(client, { job_role_id, orgId }) {
         AND COALESCE(mob_desk, 'D') = 'D'
         AND COALESCE(is_group, false) = true
         AND LOWER(TRIM(label)) = LOWER($2)
+        AND COALESCE(int_status, 1) = 1
       ORDER BY sequence NULLS LAST
       LIMIT 1
     `,
@@ -117,8 +136,10 @@ async function ensureConsumablesNav(client, orgId, logLabel = 'ConsumablesNav') 
       );
       continue;
     }
+    if (!groupId) continue;
 
     for (const item of CONSUMABLES_NAV_ITEMS) {
+      // Any row (including soft-deleted) means "already provisioned / intentionally removed".
       const exists = await client.query(
         `
           SELECT 1

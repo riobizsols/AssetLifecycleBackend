@@ -78,8 +78,10 @@ function downtimeMinutesInWindow(breaks, windowStart, windowEnd) {
   if (!Array.isArray(breaks) || !windowStart || !windowEnd) return 0;
   let total = 0;
   for (const b of breaks) {
-    if (!b?.break_start || !b?.break_end) continue;
-    total += overlapMinutes(b.break_start, b.break_end, windowStart, windowEnd);
+    if (!b?.break_start) continue;
+    // Open CBM breaks (null end) count through "now" for live availability
+    const end = b.break_end || new Date();
+    total += overlapMinutes(b.break_start, end, windowStart, windowEnd);
   }
   return Math.max(0, total);
 }

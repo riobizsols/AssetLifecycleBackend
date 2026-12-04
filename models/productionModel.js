@@ -203,6 +203,29 @@ exports.listLineAssets = async (lineId, orgId) => {
   return rows;
 };
 
+/** Distinct assets assigned to any active production line (for downtime / production pickers). */
+exports.listProductionLineMachines = async (orgId) => {
+  await ensure();
+  const params = [];
+  let sql = `
+    SELECT DISTINCT ON (a.asset_id)
+           a.asset_id, a.text AS asset_name, a.text, a.serial_number,
+           a.asset_type_id, at.text AS asset_type_name
+      FROM "tblProductionLineAsset" pla
+      JOIN "tblProductionLine" l ON l.line_id = pla.line_id AND COALESCE(l.int_status, 1) = 1
+      JOIN "tblAssets" a ON a.asset_id = pla.asset_id
+      LEFT JOIN "tblAssetTypes" at ON at.asset_type_id = a.asset_type_id
+     WHERE 1=1`;
+  if (orgId) {
+    params.push(orgId);
+    sql += ` AND pla.org_id = $${params.length} AND (l.org_id = $${params.length} OR l.org_id IS NULL)`;
+  }
+  sql += ` ORDER BY a.asset_id, a.text ASC`;
+  const { rows } = await getDb().query(sql, params);
+  rows.sort((x, y) => String(x.asset_name || '').localeCompare(String(y.asset_name || '')));
+  return rows;
+};
+
 exports.setLineAssets = async (lineId, assetIds, orgId, userId) => {
   await ensure();
   await getDb().query(`DELETE FROM "tblProductionLineAsset" WHERE line_id = $1`, [lineId]);
@@ -238,7 +261,8 @@ exports.listMachAvail = async ({ orgId, assetId, from, to } = {}) => {
   }
   if (from) {
     params.push(from);
-    sql += ` AND m.break_end >= $${params.length}::timestamp`;
+    // Open breaks (null end) stay visible while overlapping the window
+    sql += ` AND (m.break_end IS NULL OR m.break_end >= $${params.length}::timestamp)`;
   }
   if (to) {
     params.push(to);
@@ -249,20 +273,59 @@ exports.listMachAvail = async ({ orgId, assetId, from, to } = {}) => {
   return rows;
 };
 
-exports.createMachAvail = async ({ asset_id, break_start, break_end, reason, org_id, user_id }) => {
+exports.createMachAvail = async ({ asset_id, break_start, break_end, reason, org_id, user_id, source_ref }) => {
   await ensure();
-  if (new Date(break_end) <= new Date(break_start)) {
+  if (break_end != null && break_end !== '' && new Date(break_end) <= new Date(break_start)) {
     throw new Error('break_end must be after break_start');
   }
   const machaval_id = await generateCustomId('mach_avail', 3);
+  const endTs = break_end != null && break_end !== '' ? break_end : null;
   await getDb().query(
     `INSERT INTO "tblMachAvail"
-       (machaval_id, asset_id, break_start, break_end, reason, org_id, created_by, created_on, changed_by, changed_on)
-     VALUES ($1,$2,$3::timestamp,$4::timestamp,$5,$6,$7,NOW(),$7,NOW())`,
-    [machaval_id, asset_id, break_start, break_end, reason || null, org_id, user_id],
+       (machaval_id, asset_id, break_start, break_end, reason, source_ref, org_id, created_by, created_on, changed_by, changed_on)
+     VALUES ($1,$2,$3::timestamp,$4::timestamp,$5,$6,$7,$8,NOW(),$8,NOW())`,
+    [machaval_id, asset_id, break_start, endTs, reason || null, source_ref || null, org_id, user_id],
   );
   const { rows } = await getDb().query(`SELECT * FROM "tblMachAvail" WHERE machaval_id = $1`, [machaval_id]);
   return rows[0];
+};
+
+/** Open a CBM-linked downtime row (break_end null). Idempotent per asset+cbm while open. */
+exports.openCbmBreak = async ({ asset_id, org_id, cbm_id, reason, user_id = 'CBM' }) => {
+  await ensure();
+  if (!asset_id || !org_id || !cbm_id) return null;
+  const { rows: existing } = await getDb().query(
+    `SELECT * FROM "tblMachAvail"
+      WHERE asset_id = $1 AND org_id = $2 AND source_ref = $3 AND break_end IS NULL
+      ORDER BY break_start DESC
+      LIMIT 1`,
+    [asset_id, org_id, cbm_id],
+  );
+  if (existing[0]) return existing[0];
+
+  const machaval_id = await generateCustomId('mach_avail', 3);
+  await getDb().query(
+    `INSERT INTO "tblMachAvail"
+       (machaval_id, asset_id, break_start, break_end, reason, source_ref, org_id, created_by, created_on, changed_by, changed_on)
+     VALUES ($1,$2,NOW(),NULL,$3,$4,$5,$6,NOW(),$6,NOW())`,
+    [machaval_id, asset_id, (reason || `CBM ${cbm_id}`).slice(0, 255), cbm_id, org_id, user_id],
+  );
+  const { rows } = await getDb().query(`SELECT * FROM "tblMachAvail" WHERE machaval_id = $1`, [machaval_id]);
+  return rows[0] || null;
+};
+
+/** Close open CBM downtime when condition returns to normal. */
+exports.closeCbmBreak = async ({ asset_id, org_id, cbm_id, user_id = 'CBM' }) => {
+  await ensure();
+  if (!asset_id || !org_id || !cbm_id) return null;
+  const { rows } = await getDb().query(
+    `UPDATE "tblMachAvail"
+        SET break_end = NOW(), changed_by = $4, changed_on = NOW()
+      WHERE asset_id = $1 AND org_id = $2 AND source_ref = $3 AND break_end IS NULL
+      RETURNING *`,
+    [asset_id, org_id, cbm_id, user_id],
+  );
+  return rows[0] || null;
 };
 
 exports.updateMachAvail = async (id, { asset_id, break_start, break_end, reason, org_id, user_id }) => {
@@ -390,7 +453,7 @@ async function loadBreaks(orgId, assetIds, fromTs, toTs) {
   let sql = `
     SELECT * FROM "tblMachAvail"
      WHERE asset_id = ANY($1::text[])
-       AND break_end >= $2::timestamp
+       AND (break_end IS NULL OR break_end >= $2::timestamp)
        AND break_start <= $3::timestamp`;
   if (orgId) {
     params.push(orgId);

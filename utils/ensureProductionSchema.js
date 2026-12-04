@@ -79,8 +79,9 @@ const CREATE_STATEMENTS = [
       machaval_id   character varying(50) PRIMARY KEY,
       asset_id      character varying(50) NOT NULL,
       break_start   timestamp without time zone NOT NULL,
-      break_end     timestamp without time zone NOT NULL,
+      break_end     timestamp without time zone,
       reason        character varying(255),
+      source_ref    character varying(50),
       org_id        character varying(50),
       ${AUDIT_COLUMNS}
     )`,
@@ -127,8 +128,15 @@ const FOREIGN_KEYS = [
   },
 ];
 
+const ALTER_STATEMENTS = [
+  // Open CBM breaks: break_end is null until condition returns to normal
+  `ALTER TABLE "tblMachAvail" ALTER COLUMN break_end DROP NOT NULL`,
+  `ALTER TABLE "tblMachAvail" ADD COLUMN IF NOT EXISTS source_ref character varying(50)`,
+];
+
 const INDEXES = [
   `CREATE INDEX IF NOT EXISTS idx_tblMachAvail_asset_time ON "tblMachAvail"(asset_id, break_start, break_end)`,
+  `CREATE INDEX IF NOT EXISTS idx_tblMachAvail_open_source ON "tblMachAvail"(org_id, source_ref) WHERE break_end IS NULL`,
   `CREATE INDEX IF NOT EXISTS idx_tblProductionData_asset_date ON "tblProductionData"(asset_id, prod_date)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS uq_tblProductionData_asset_date_shift
      ON "tblProductionData"(asset_id, prod_date, COALESCE(shift_id, ''))`,
@@ -143,6 +151,12 @@ async function ensureProductionSchema(dbPool) {
     throw new Error('ensureProductionSchema requires a db pool/client with .query()');
   }
 
+  // Additive ALTERs always run so open-break columns apply even if this pool was
+  // already marked ready earlier in the process lifetime.
+  for (const sql of ALTER_STATEMENTS) {
+    await safeQuery(dbPool, sql);
+  }
+
   if (readyByPool.get(dbPool)) return { skipped: true };
   const inflight = inflightByPool.get(dbPool);
   if (inflight) return inflight;
@@ -151,6 +165,9 @@ async function ensureProductionSchema(dbPool) {
     await safeQuery(dbPool, `SELECT pg_advisory_lock($1)`, [PRODUCTION_SCHEMA_LOCK_KEY]);
     try {
       for (const sql of CREATE_STATEMENTS) {
+        await safeQuery(dbPool, sql);
+      }
+      for (const sql of ALTER_STATEMENTS) {
         await safeQuery(dbPool, sql);
       }
       for (const fk of FOREIGN_KEYS) {

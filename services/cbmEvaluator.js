@@ -6,6 +6,7 @@
  */
 const { getDbFromContext } = require('../utils/dbContext');
 const opcModel = require('../models/opcModel');
+const productionModel = require('../models/productionModel');
 const maintenanceModel = require('../models/maintenanceScheduleModel');
 const inspectionModel = require('../models/inspectionScheduleModel');
 const operationalCache = require('../utils/operationalCache');
@@ -69,17 +70,26 @@ const getCbmMaintTypeId = async (orgId) => {
   return rows[0]?.maint_type_id || null;
 };
 
-const findOpenCbmMaintenance = async (assetId, orgId, maintTypeId) => {
+/**
+ * Only treat THIS rule's prior trigger as still open.
+ * A different tag on the same asset must still be allowed to open its own CBM maintenance;
+ * previously any open CBM AMS/WFAMSH on the asset blocked every other rule (no new WO +
+ * confusing "maintenance not initiated" when Matrikon exceeded a second threshold).
+ */
+const findOpenCbmMaintenanceForRule = async (rule, orgId, maintTypeId) => {
+  const ref = String(rule.last_trigger_ref || '').trim();
+  if (!ref) return null;
+
   const { rows } = await getDb().query(
     `SELECT ams_id AS ref FROM "tblAssetMaintSch"
-      WHERE asset_id = $1 AND org_id = $2 AND maint_type_id = $3
+      WHERE ams_id = $1 AND asset_id = $2 AND org_id = $3 AND maint_type_id = $4
         AND COALESCE(status, '') NOT IN ('CO', 'CA', 'CF')
      UNION ALL
      SELECT wfamsh_id AS ref FROM "tblWFAssetMaintSch_H"
-      WHERE asset_id = $1 AND org_id = $2 AND maint_type_id = $3
+      WHERE wfamsh_id = $1 AND asset_id = $2 AND org_id = $3 AND maint_type_id = $4
         AND COALESCE(status, '') NOT IN ('CO', 'CA', 'CF')
      LIMIT 1`,
-    [assetId, orgId, maintTypeId],
+    [ref, rule.asset_id, orgId, maintTypeId],
   );
   return rows[0]?.ref || null;
 };
@@ -88,8 +98,10 @@ const createCbmMaintenance = async (rule, orgId, note) => {
   const maintTypeId = await getCbmMaintTypeId(orgId);
   if (!maintTypeId) return { status: 'error', message: `Maintenance type "${CBM_MAINT_TYPE_TEXT}" is not set up` };
 
-  const open = await findOpenCbmMaintenance(rule.asset_id, orgId, maintTypeId);
-  if (open) return { status: 'skipped', message: `CBM maintenance ${open} is already open`, ref: open };
+  const open = await findOpenCbmMaintenanceForRule(rule, orgId, maintTypeId);
+  if (open) {
+    return { status: 'skipped', message: `CBM maintenance ${open} is already open for ${rule.cbm_id}`, ref: open };
+  }
 
   const assetRes = await getDb().query(
     `SELECT asset_type_id, service_vendor_id, purchase_vendor_id
@@ -213,6 +225,28 @@ exports.evaluateReadings = async (serverId, orgId, readings) => {
 
     if (!met || rule.is_met) {
       const status = met ? 'still_met' : 'not_met';
+      try {
+        if (!met) {
+          // Condition returned to normal → close open downtime
+          await productionModel.closeCbmBreak({
+            asset_id: rule.asset_id,
+            org_id: orgId,
+            cbm_id: rule.cbm_id,
+          });
+        } else {
+          // Still exceeded → keep / heal open downtime row
+          const unit = rule.unit ? ` ${rule.unit}` : '';
+          const note = `${rule.cbm_id}: ${rule.tag_name} = ${raw}${unit} (${rule.operator} ${[rule.value1, rule.value2].filter((v) => v != null).join(' / ')})`.slice(0, 250);
+          await productionModel.openCbmBreak({
+            asset_id: rule.asset_id,
+            org_id: orgId,
+            cbm_id: rule.cbm_id,
+            reason: note,
+          });
+        }
+      } catch (err) {
+        console.error(`[CBM] ${rule.cbm_id} mach-avail: ${err.message}`);
+      }
       await opcModel.saveRuleEvaluation(rule.cbm_id, { value: raw, isMet: met, outcome: status });
       results.push({ cbm_id: rule.cbm_id, status, value: raw });
       continue;
@@ -220,6 +254,19 @@ exports.evaluateReadings = async (serverId, orgId, readings) => {
 
     const unit = rule.unit ? ` ${rule.unit}` : '';
     const note = `${rule.cbm_id}: ${rule.tag_name} = ${raw}${unit} (${rule.operator} ${[rule.value1, rule.value2].filter((v) => v != null).join(' / ')})`.slice(0, 250);
+
+    // First exceed → open downtime immediately (break_start now, break_end null)
+    try {
+      await productionModel.openCbmBreak({
+        asset_id: rule.asset_id,
+        org_id: orgId,
+        cbm_id: rule.cbm_id,
+        reason: note,
+      });
+    } catch (err) {
+      console.error(`[CBM] ${rule.cbm_id} open break: ${err.message}`);
+    }
+
     let outcome;
     try {
       outcome = rule.action_type === 'INSP'
