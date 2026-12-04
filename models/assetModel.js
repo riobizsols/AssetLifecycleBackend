@@ -792,7 +792,11 @@ const deleteAsset = async (asset_id) => {
   try {
     await client.query("BEGIN");
 
-    // Delete asset property values first
+    // Clear dependents that block asset delete (dept auto-assign often has no employee).
+    await client.query(
+      'DELETE FROM "tblAssetAssignments" WHERE asset_id = $1',
+      [asset_id],
+    );
     await client.query('DELETE FROM "tblAssetPropValues" WHERE asset_id = $1', [
       asset_id,
     ]);
@@ -821,7 +825,11 @@ const deleteMultipleAssets = async (asset_ids) => {
   try {
     await client.query("BEGIN");
 
-    // Delete asset property values first
+    // Clear dependents that block asset delete (dept auto-assign often has no employee).
+    await client.query(
+      'DELETE FROM "tblAssetAssignments" WHERE asset_id = ANY($1::text[])',
+      [asset_ids],
+    );
     await client.query(
       'DELETE FROM "tblAssetPropValues" WHERE asset_id = ANY($1::text[])',
       [asset_ids],

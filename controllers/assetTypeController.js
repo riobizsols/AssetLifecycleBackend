@@ -226,7 +226,11 @@ const getAssetTypesByGroupRequired = async (req, res) => {
     try {
         const { getEffectiveListContext } = require('../utils/acmAccess');
         const context = getEffectiveListContext(req);
-        const org_id = context.orgId || req.user?.org_id || null;
+        const org_id =
+          req.tenant_org_id ||
+          context.orgId ||
+          req.user?.org_id ||
+          null;
         const result = await model.getAssetTypesByGroupRequired(org_id);
         res.status(200).json({
             success: true,
