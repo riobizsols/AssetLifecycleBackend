@@ -14,6 +14,8 @@ const {
   snoozeExpiryNotificationAction,
   openStockNotification,
   discardStockNotificationAction,
+  setTaxDueFromNotification,
+  getTaxDueLands,
 } = require('../controllers/notificationController');
 const { protect } = require('../middlewares/authMiddleware');
 
@@ -44,6 +46,9 @@ router.put('/warranty/:notifyId/scrap', scrapFromWarrantyNotification);
 router.put('/expiry/:notifyId/open', openExpiryNotification);
 router.put('/expiry/:notifyId/discard', discardExpiryNotificationAction);
 router.put('/expiry/:notifyId/snooze', snoozeExpiryNotificationAction);
+
+router.get('/tax-due', getTaxDueLands);
+router.put('/tax-due', setTaxDueFromNotification);
 
 router.put('/stock/:notifyId/open', openStockNotification);
 router.put('/stock/:notifyId/discard', discardStockNotificationAction);

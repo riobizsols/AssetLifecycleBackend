@@ -236,6 +236,7 @@ app.use("/api", employeeTechCertRoutes);
 app.use("/api/asset-types", asset_typeRoutes); // Fixed the route registration
 // Asset docs must be registered before /api/assets so /assets/:id/docs is not swallowed.
 app.use("/api", assetDocsRoutes);
+app.use("/api/property-shares", require("./routes/propertyShareRoutes"));
 app.use("/api/assets", assetRoutes);
 app.use("/api/asset-assignments", assetAssignmentRoutes);
 app.use("/api/asset-usage", assetUsageRoutes);

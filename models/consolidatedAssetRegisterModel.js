@@ -196,6 +196,27 @@ async function getMappedProperties(orgIds) {
   }));
 }
 
+const LAND_LOCATION_SQL = `
+  COALESCE(
+    NULLIF(TRIM(a.location), ''),
+    (
+      SELECT TRIM(apv.value)
+      FROM "tblAssetPropValues" apv
+      LEFT JOIN "tblProps" p_direct
+        ON p_direct.prop_id = apv.asset_type_prop_id
+      LEFT JOIN "tblAssetTypeProps" atp
+        ON atp.asset_type_prop_id = apv.asset_type_prop_id
+      LEFT JOIN "tblProps" p_map
+        ON p_map.prop_id = atp.prop_id
+      WHERE apv.asset_id = a.asset_id
+        AND LOWER(BTRIM(COALESCE(p_direct.property, p_map.property, ''))) = 'location'
+        AND NULLIF(TRIM(apv.value), '') IS NOT NULL
+      LIMIT 1
+    ),
+    '—'
+  )
+`;
+
 const ASSET_PROPERTIES_SQL = `
   (
     SELECT COALESCE(jsonb_object_agg(src.prop_id, src.value), '{}'::jsonb)
@@ -519,10 +540,33 @@ async function getRegister(filters = {}) {
           COALESCE(at.text, a.asset_type_id, '—') AS asset_type,
           a.asset_type_id,
           COALESCE(a.current_status, '—') AS status,
+          COALESCE(
+            NULLIF(TRIM(a.description), ''),
+            NULLIF(TRIM(a.text), ''),
+            NULLIF(TRIM(at.text), ''),
+            a.asset_id
+          ) AS land_name,
+          ${LAND_LOCATION_SQL} AS land_location,
+          land_sale.sold_on,
+          CASE
+            WHEN land_sale.sold_on IS NOT NULL
+              OR LOWER(BTRIM(COALESCE(a.current_status, ''))) IN ('sold', 'scrap sold', 'disposed', 'scrapped')
+            THEN 'Sold'
+            ELSE 'Unsold'
+          END AS availability,
           ${ACQUISITION_SQL}::float8 AS acquisition_value,
           ${BOOK_VALUE_SQL}::float8 AS book_value,
           ${ASSET_PROPERTIES_SQL} AS properties
         ${BASE_JOINS}
+        LEFT JOIN LATERAL (
+          SELECT ssh.sale_date AS sold_on
+          FROM "tblScrapSales_D" ssd
+          INNER JOIN "tblAssetScrapDet" asd ON asd.asd_id = ssd.asd_id
+          INNER JOIN "tblScrapSales_H" ssh ON ssh.ssh_id = ssd.ssh_id
+          WHERE asd.asset_id = a.asset_id
+          ORDER BY ssh.sale_date DESC NULLS LAST
+          LIMIT 1
+        ) land_sale ON true
         ${where}
         ORDER BY institution ASC, campus ASC, a.asset_id ASC
         LIMIT $${limitIdx} OFFSET $${offsetIdx}
@@ -545,6 +589,10 @@ async function getRegister(filters = {}) {
       asset_type: r.asset_type,
       asset_type_id: r.asset_type_id,
       status: r.status,
+      land_name: r.land_name,
+      land_location: r.land_location,
+      availability: r.availability,
+      sold_on: r.sold_on || null,
       acquisition_value: num(r.acquisition_value),
       book_value: num(r.book_value),
       properties: r.properties && typeof r.properties === 'object' ? r.properties : {},

@@ -114,6 +114,9 @@ const getAllAssetTypes = async (org_id = null, scope = {}) => {
 
     // Asset types are organization master data, but department/branch mappings
     // define which types are relevant in the active ACM working context.
+    // Real estate types are not mapped to a department, so the master list
+    // must still show every type created for that organization.
+    const isRealEstateOrg = String(org_id || "").trim().toUpperCase() === "ORG007";
     const deptId = scope.deptId || null;
     const branchId = scope.branchId || null;
     const deptIds = Array.isArray(scope.deptIds)
@@ -123,7 +126,7 @@ const getAllAssetTypes = async (org_id = null, scope = {}) => {
         ? scope.branchIds.map(String).filter(Boolean)
         : [];
 
-    if (deptId || branchId || deptIds.length || branchIds.length) {
+    if (!isRealEstateOrg && (deptId || branchId || deptIds.length || branchIds.length)) {
         const mappingConditions = [
             'dat.asset_type_id = "tblAssetTypes".asset_type_id',
             'dat.org_id = "tblAssetTypes".org_id',
@@ -537,18 +540,51 @@ const getAssetTypesByInspectionRequired = async (org_id = null, scope = {}) => {
 };
 
 const deleteAssetType = async (asset_type_id) => {
+    const dbPool = getDb();
+    const client = await dbPool.connect();
     try {
-        const query = `
-            DELETE FROM "tblAssetTypes"
-            WHERE asset_type_id = $1
-            RETURNING *
-        `;
-        
-        const dbPool = getDb();
-        return await dbPool.query(query, [asset_type_id]);
+        await client.query('BEGIN');
+        // Property selections and other setup rows belong to the type.
+        // They are removed with the type when no asset uses it.
+        await client.query(
+            `
+              DELETE FROM "tblAssetPropValues"
+              WHERE asset_type_prop_id IN (
+                SELECT asset_type_prop_id
+                FROM "tblAssetTypeProps"
+                WHERE asset_type_id = $1
+              )
+            `,
+            [asset_type_id]
+        );
+        const setupTables = [
+            ['tblAssetTypeProps', 'asset_type_id'],
+            ['tblATDocs', 'asset_type_id'],
+            ['tblATBRReasonCodes', 'asset_type_id'],
+            ['tblATMaintCert', 'asset_type_id'],
+            ['tblATMaintCheckList', 'asset_type_id'],
+            ['tblATMaintFreq', 'asset_type_id'],
+            ['tblATUtilityMap', 'assettype_id'],
+            ['tblAuditATMapping', 'assettype_id'],
+            ['tblDeptAssetTypes', 'asset_type_id'],
+            ['tblSPCatATMap', 'asset_type_id'],
+            ['tblWFScrapSeq', 'asset_type_id'],
+        ];
+        for (const [table, column] of setupTables) {
+            await client.query(`DELETE FROM "${table}" WHERE "${column}" = $1`, [asset_type_id]);
+        }
+        const result = await client.query(
+            `DELETE FROM "tblAssetTypes" WHERE asset_type_id = $1 RETURNING *`,
+            [asset_type_id]
+        );
+        await client.query('COMMIT');
+        return result;
     } catch (error) {
+        await client.query('ROLLBACK');
         console.error('Error in deleteAssetType:', error);
         throw error;
+    } finally {
+        client.release();
     }
 };
     

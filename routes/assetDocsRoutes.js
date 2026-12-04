@@ -1,10 +1,12 @@
 const express = require('express');
 const router = express.Router();
 const { protect } = require('../middlewares/authMiddleware');
+const { blockPropertyViewerWrites } = require('../middlewares/propertyViewer');
 const { uploadAssetDoc, listDocs, getDownloadUrl, streamAssetDocFile, updateDocArchiveStatus } = require('../controllers/assetDocsController');
 
 // Apply authentication to all routes
 router.use(protect);
+router.use(blockPropertyViewerWrites);
 
 router.post('/assets/:asset_id/docs/upload', (req, res, next) => {
   req.body = req.body || {};

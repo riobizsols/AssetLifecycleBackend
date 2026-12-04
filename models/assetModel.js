@@ -728,6 +728,38 @@ const getAssetTypeAssignmentType = async (asset_id) => {
   return await dbPool.query(query, [asset_id]);
 };
 
+const setTaxDueDateForOrg = async (asset_id, org_id, tax_due_date) => {
+  const dbPool = getDb();
+  const result = await dbPool.query(
+    `UPDATE "tblAssets"
+     SET tax_due_date = $1, changed_on = CURRENT_TIMESTAMP
+     WHERE asset_id = $2 AND org_id = $3
+     RETURNING asset_id, tax_due_date`,
+    [tax_due_date, asset_id, org_id],
+  );
+  return result.rows[0] || null;
+};
+
+const setTaxDueDate = async (asset_id, tax_due_date) => {
+  const dbPool = getDb();
+  return dbPool.query(
+    `UPDATE "tblAssets"
+     SET tax_due_date = $1, changed_on = CURRENT_TIMESTAMP
+     WHERE asset_id = $2`,
+    [tax_due_date, asset_id],
+  );
+};
+
+const setLandAreaSqft = async (asset_id, land_area_sqft) => {
+  const dbPool = getDb();
+  return dbPool.query(
+    `UPDATE "tblAssets"
+     SET land_area_sqft = $1, changed_on = CURRENT_TIMESTAMP
+     WHERE asset_id = $2`,
+    [land_area_sqft, asset_id],
+  );
+};
+
 const insertAssetPropValue = async (propValueData) => {
   const { asset_id, org_id, asset_type_prop_id, value } = propValueData;
 
@@ -1659,6 +1691,9 @@ module.exports = {
   checkProdServExists,
   getAssetTypeAssignmentType,
   insertAssetPropValue,
+  setLandAreaSqft,
+  setTaxDueDate,
+  setTaxDueDateForOrg,
   generateAssetId,
   deleteAsset,
   deleteMultipleAssets,

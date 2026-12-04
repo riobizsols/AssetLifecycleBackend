@@ -31,6 +31,11 @@ const {
   discardStockNotification,
 } = require('../models/stockStatusNotifyModel');
 const scrapMaintenanceModel = require('../models/scrapMaintenanceModel');
+const {
+  getTaxNotificationsByUser,
+  ensureTaxNotificationsForOrg,
+  listTaxDueLands,
+} = require('../models/assetTaxNotifyModel');
 
 // Get all maintenance notifications for an organization
 const getAllNotifications = async (req, res) => {
@@ -137,6 +142,24 @@ const getUserNotifications = async (req, res) => {
       console.warn(
         `🐛 [getUserNotifications] Warranty notifications skipped: ${warrantyErr.message}`
       );
+    }
+    let taxNotifications = [];
+    const isRealEstateOrg = [req.user?.tenant_org_id, req.user?.org_id, orgId]
+      .some((id) => String(id || "").trim().toUpperCase() === "ORG007");
+    if (isRealEstateOrg) {
+      try {
+        await ensureTaxNotificationsForOrg({ orgId, empIntId: userId });
+        taxNotifications = await getTaxNotificationsByUser({
+          empIntId: userId,
+          orgId,
+          branchId,
+          hasSuperAccess: req.user?.hasSuperAccess || false,
+        });
+      } catch (taxErr) {
+        console.warn(
+          `🐛 [getUserNotifications] Tax notifications skipped: ${taxErr.message}`
+        );
+      }
     }
     try {
       expiryNotifications = await getExpiryNotificationsByUser({
@@ -298,6 +321,45 @@ const getUserNotifications = async (req, res) => {
         "warranty_period"
       )
     );
+
+    const formattedTaxNotifications = taxNotifications.map((notification) => {
+      let daysUntilDue = null;
+      if (notification.tax_due_date) {
+        const due = new Date(notification.tax_due_date);
+        const dueDay = Date.UTC(due.getUTCFullYear(), due.getUTCMonth(), due.getUTCDate());
+        const now = new Date();
+        const today = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+        daysUntilDue = Math.round((dueDay - today) / (1000 * 60 * 60 * 24));
+      }
+      return {
+        id: notification.notify_id,
+        wfamshId: null,
+        workflowId: notification.notify_id,
+        workflowType: "TAX",
+        route: `/assets`,
+        userId,
+        userName: "Land Tax",
+        userEmail: null,
+        status: mapStatus(notification.status),
+        dueDate: notification.tax_due_date || null,
+        cutoffDate: notification.tax_due_date || null,
+        daysUntilDue,
+        daysUntilCutoff: daysUntilDue,
+        isUrgent: daysUntilDue != null && daysUntilDue <= 2,
+        isOverdue: daysUntilDue != null && daysUntilDue < 0,
+        maintenanceType: "Land Tax",
+        assetId: notification.asset_id,
+        assetTypeName: notification.asset_name || "Land",
+        isGroupMaintenance: false,
+        groupId: null,
+        groupName: null,
+        groupAssetCount: null,
+        notifyId: notification.notify_id,
+        notificationStatus: mapStatus(notification.status),
+        title: "Land Tax",
+        body: notification.body || "",
+      };
+    });
 
     const formattedExpiryNotifications = expiryNotifications.map((notification) => {
       const status = mapExpiryStatus(notification.status);
@@ -491,6 +553,7 @@ const getUserNotifications = async (req, res) => {
       data: [
         ...formattedNotifications,
         ...formattedWarrantyNotifications,
+        ...formattedTaxNotifications,
         ...formattedExpiryNotifications,
         ...formattedSpareIssuedNotifications,
         ...formattedConsumptionMissNotifications,
@@ -499,6 +562,7 @@ const getUserNotifications = async (req, res) => {
       count:
         formattedNotifications.length +
         formattedWarrantyNotifications.length +
+        formattedTaxNotifications.length +
         formattedExpiryNotifications.length +
         formattedSpareIssuedNotifications.length +
         formattedConsumptionMissNotifications.length +
@@ -814,6 +878,56 @@ const discardStockNotificationAction = async (req, res) => {
   }
 };
 
+const getTaxDueLands = async (req, res) => {
+  try {
+    const isRealEstateOrg = [req.user?.tenant_org_id, req.user?.org_id]
+      .some((id) => String(id || "").trim().toUpperCase() === "ORG007");
+    if (!isRealEstateOrg) {
+      return res.json({ success: true, data: [] });
+    }
+    const orgId = req.user?.org_id || req.user?.tenant_org_id;
+    const rows = await listTaxDueLands(orgId);
+    return res.json({ success: true, data: rows });
+  } catch (error) {
+    console.error("Error loading tax due lands:", error);
+    return res.status(500).json({ success: false, message: "Failed to load lands" });
+  }
+};
+
+const setTaxDueFromNotification = async (req, res) => {
+  try {
+    const isRealEstateOrg = [req.user?.tenant_org_id, req.user?.org_id]
+      .some((id) => String(id || "").trim().toUpperCase() === "ORG007");
+    if (!isRealEstateOrg) {
+      return res.status(403).json({ success: false, message: "Tax due is not available for this organization" });
+    }
+
+    const assetId = String(req.body?.asset_id || "").trim();
+    const dueText = String(req.body?.tax_due_date || "").trim().slice(0, 10);
+    if (!assetId || !/^\d{4}-\d{2}-\d{2}$/.test(dueText)) {
+      return res.status(400).json({ success: false, message: "Choose a land and a tax due date" });
+    }
+
+    const orgId = req.user?.org_id || req.user?.tenant_org_id;
+    const assetModel = require("../models/assetModel");
+    const updated = await assetModel.setTaxDueDateForOrg(assetId, orgId, dueText);
+    if (!updated) {
+      return res.status(404).json({ success: false, message: "Land not found" });
+    }
+
+    await ensureTaxNotificationsForOrg({ orgId, empIntId: req.user?.emp_int_id });
+    return res.json({
+      success: true,
+      message: "Tax due date saved",
+      asset_id: updated.asset_id,
+      tax_due_date: dueText,
+    });
+  } catch (error) {
+    console.error("Error saving tax due date:", error);
+    return res.status(500).json({ success: false, message: "Failed to save the tax due date" });
+  }
+};
+
 module.exports = {
   getAllNotifications,
   getUserNotifications,
@@ -828,4 +942,6 @@ module.exports = {
   snoozeExpiryNotificationAction,
   openStockNotification,
   discardStockNotificationAction,
+  setTaxDueFromNotification,
+  getTaxDueLands,
 }; 

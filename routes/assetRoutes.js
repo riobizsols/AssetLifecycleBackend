@@ -4,6 +4,7 @@ const controller = require("../controllers/assetController");
 const bulkController = require("../controllers/assetBulkUploadController");
 const { authorize } = require("../middlewares/authorize");
 const { protect } = require("../middlewares/authMiddleware");
+const { blockPropertyViewerWrites } = require("../middlewares/propertyViewer");
 const {
   uploadAssetDoc,
   listDocs,
@@ -13,6 +14,7 @@ const {
 router.get("/expiring-30-days-by-type", controller.getAssetsExpiringWithin30DaysByType);
 
 router.use(protect);
+router.use(blockPropertyViewerWrites);
     
 // router.post("/", controller.addAsset); // Commented out - using /add route instead
 router.post("/add", controller.createAsset); // web route

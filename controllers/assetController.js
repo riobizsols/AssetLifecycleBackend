@@ -1918,15 +1918,49 @@ const createAsset = async (req, res) => {
             return res.status(400).json({ error: "text, and org_id are required fields" });
         }
 
-        // purchase_vendor_id is NOT NULL in tblAssets.
-        if (!purchase_vendor_id) {
+        const isRealEstateOrg = [req.user?.tenant_org_id, req.user?.org_id, finalOrgId]
+            .some((id) => String(id || "").trim().toUpperCase() === "ORG007");
+
+        if (isRealEstateOrg && !String(description || "").trim()) {
+            return res.status(400).json({ error: "Asset name is required" });
+        }
+
+        // 1 cent = 435.6 sq ft. Stored land area is always square feet.
+        const CENT_TO_SQFT = 435.6;
+        let landAreaSqft = null;
+        if (isRealEstateOrg && String(req.body.land_measurement ?? "").trim()) {
+            const measurementText = String(req.body.land_measurement).trim();
+            const unit = String(req.body.land_measurement_unit || "sqft").trim().toLowerCase();
+            if (!/^\d+(\.\d+)?$/.test(measurementText) || (unit !== "sqft" && unit !== "cent")) {
+                return res.status(400).json({ error: "Enter a valid land measurement" });
+            }
+            const amount = Number(measurementText);
+            if (!Number.isFinite(amount) || amount <= 0) {
+                return res.status(400).json({ error: "Enter a valid land measurement" });
+            }
+            const sqft = unit === "cent" ? amount * CENT_TO_SQFT : amount;
+            landAreaSqft = Math.round(sqft * 100) / 100;
+        }
+
+        let taxDueDate = null;
+        if (isRealEstateOrg && String(req.body.tax_due_date ?? "").trim()) {
+            const dueText = String(req.body.tax_due_date).trim().slice(0, 10);
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(dueText) || Number.isNaN(new Date(`${dueText}T00:00:00`).getTime())) {
+                return res.status(400).json({ error: "Enter a valid tax due date" });
+            }
+            taxDueDate = dueText;
+        }
+
+        // purchase_vendor_id is NOT NULL in tblAssets, except the real-estate org
+        // where purchase, vendor, accounting, and insurance are not collected.
+        if (!purchase_vendor_id && !isRealEstateOrg) {
             return res.status(400).json({
                 error: "Purchase vendor is required"
             });
         }
 
         // Enforce service vendor when asset type maintenance is vendor-managed.
-        if (asset_type_id) {
+        if (asset_type_id && !isRealEstateOrg) {
             const vendorMaintained = await model.isAssetTypeVendorMaintained(asset_type_id, finalOrgId);
             if (vendorMaintained && !service_vendor_id) {
                 return res.status(400).json({
@@ -2160,6 +2194,14 @@ if (useful_life_years && useful_life_years > 0) {
                         });
                     }
                 }
+            }
+
+            if (landAreaSqft != null) {
+                await model.setLandAreaSqft(insertedAssetId, landAreaSqft);
+            }
+
+            if (taxDueDate) {
+                await model.setTaxDueDate(insertedAssetId, taxDueDate);
             }
 
             // When ACM context is department-scoped, map the new asset to that dept
