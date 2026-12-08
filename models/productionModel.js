@@ -682,6 +682,17 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
     opcConnected = servers.rows.some((s) => s.is_fresh);
 
     if (allAssetIds.length) {
+      // Drop stuck alerts whose linked maintenance/inspection is already done
+      try {
+        const cbmEvaluator = require('../services/cbmEvaluator');
+        await cbmEvaluator.healStaleLatches({
+          orgId,
+          assetIds: [...new Set(allAssetIds)],
+        });
+      } catch (healErr) {
+        console.error('[dashboard] CBM healStaleLatches:', healErr.message || healErr);
+      }
+
       const cbm = await getDb().query(
         `SELECT c.cbm_id, c.asset_id, c.is_met, c.last_value, c.last_evaluated_on, c.last_triggered_on,
                 c.operator, c.value1, c.value2, c.condition,

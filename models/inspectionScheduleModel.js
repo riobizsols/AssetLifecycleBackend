@@ -581,7 +581,22 @@ const updateInspectionRecord = async (ais_id, org_id, updateData) => {
     RETURNING *
   `;
   
-  return await getDb().query(query, values);
+  const result = await getDb().query(query, values);
+
+  // CBM inspection complete/cancel → clear production alert latch
+  try {
+    const nextStatus = String(updateData?.status || result.rows[0]?.status || '')
+      .trim()
+      .toUpperCase();
+    if (result.rows.length && ['CO', 'CA', 'CF'].includes(nextStatus)) {
+      const cbmEvaluator = require('../services/cbmEvaluator');
+      await cbmEvaluator.clearAlertsForCompletedWork({ ref: ais_id, orgId: org_id });
+    }
+  } catch (err) {
+    console.error('[CBM] clear alert after inspection status:', err.message || err);
+  }
+
+  return result;
 };
 
 /**

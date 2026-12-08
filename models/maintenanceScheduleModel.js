@@ -1165,6 +1165,23 @@ const updateMaintenanceSchedule = async (amsId, updateData, orgId) => {
     }
   }
 
+  // CBM: when maintenance is completed/cancelled, clear latched production alerts
+  if (updateData?.status && result.rows.length > 0) {
+    const terminal = ['CO', 'CA', 'CF'].includes(String(updateData.status).trim().toUpperCase());
+    if (terminal) {
+      const row = result.rows[0];
+      try {
+        const cbmEvaluator = require('../services/cbmEvaluator');
+        await cbmEvaluator.clearAlertsForCompletedWork({ ref: row.ams_id, orgId });
+        if (row.wfamsh_id) {
+          await cbmEvaluator.clearAlertsForCompletedWork({ ref: row.wfamsh_id, orgId });
+        }
+      } catch (err) {
+        console.error('[CBM] clear alert after maintenance status:', err.message || err);
+      }
+    }
+  }
+
   return result;
 };
 

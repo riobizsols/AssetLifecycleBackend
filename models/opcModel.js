@@ -667,18 +667,54 @@ const logRuleReading = async (cbmId, entry) => {
 /**
  * isMet is the latched state stored on the rule; conditionMet (defaults to isMet) is what the
  * reading itself showed and is what goes into the 3-day reading log.
+ * When isMet becomes false (condition normal / work completed), clear last_trigger_ref so the
+ * next exceed can open a fresh WO and the dashboard stops showing a stale alert.
  */
-exports.saveRuleEvaluation = async (cbmId, { value, isMet, triggerRef, conditionMet = isMet, outcome }) => {
+exports.saveRuleEvaluation = async (cbmId, { value, isMet, triggerRef, conditionMet = isMet, outcome, clearTriggerRef = false }) => {
   const stored = value == null ? null : String(value).slice(0, 100);
+  const clearRef = clearTriggerRef || isMet === false;
   await getDb().query(
     `UPDATE "tblCbm"
         SET last_value = $2, last_evaluated_on = NOW(), is_met = $3,
             last_triggered_on = CASE WHEN $4::varchar IS NULL THEN last_triggered_on ELSE NOW() END,
-            last_trigger_ref = COALESCE($4::varchar, last_trigger_ref)
+            last_trigger_ref = CASE
+              WHEN $5::boolean THEN NULL
+              ELSE COALESCE($4::varchar, last_trigger_ref)
+            END
       WHERE cbm_id = $1`,
-    [cbmId, stored, isMet, triggerRef || null],
+    [cbmId, stored, isMet, triggerRef || null, clearRef],
   );
   await logRuleReading(cbmId, { value: stored, conditionMet, outcome, triggerRef });
+};
+
+/**
+ * Clear latched CBM alerts linked to a completed/cancelled maintenance or inspection.
+ * Matches tblCbm.last_trigger_ref to ams_id / wfamsh_id / ais_id.
+ */
+exports.clearLatchByTriggerRef = async ({ ref, orgId }) => {
+  const id = String(ref || '').trim();
+  if (!id) return [];
+  const params = [id];
+  let orgSql = '';
+  if (orgId) {
+    params.push(orgId);
+    orgSql = ` AND org_id = $${params.length}`;
+  }
+  const { rows } = await getDb().query(
+    `UPDATE "tblCbm"
+        SET is_met = false,
+            last_trigger_ref = NULL,
+            last_evaluated_on = NOW(),
+            changed_on = NOW(),
+            changed_by = 'CBM'
+      WHERE last_trigger_ref = $1
+        AND COALESCE(is_met, false) = true
+        AND COALESCE(int_status, 1) = 1
+        ${orgSql}
+      RETURNING cbm_id, asset_id, org_id`,
+    params,
+  );
+  return rows;
 };
 
 exports.pruneReadingLog = async (orgId) => {
