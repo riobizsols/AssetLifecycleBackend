@@ -2,6 +2,13 @@ const { getDbFromContext } = require('../utils/dbContext');
 const { generateCustomId } = require('../utils/idGenerator');
 const { ensureProductionSchema } = require('../utils/ensureProductionSchema');
 const oee = require('../services/oeeCalculator');
+const {
+  formatIstTimestamp,
+  todayIstDate,
+  toIstDateString,
+  parseIstTimestamp,
+  IST_TZ,
+} = require('../utils/istTime');
 
 const getDb = () => getDbFromContext();
 
@@ -15,19 +22,58 @@ const orgFilter = (alias, orgId, params) => {
   return { sql: ` AND ${alias}.org_id = $${params.length}`, params };
 };
 
-/** Local wall-clock timestamp for Postgres `timestamp` columns (avoid toISOString UTC skew). */
+/** IST wall-clock timestamp for Postgres `timestamp` columns (production uses IST). */
 function formatLocalSqlTimestamp(value) {
-  const d = value instanceof Date ? value : new Date(value);
-  if (Number.isNaN(d.getTime())) return String(value);
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  return formatIstTimestamp(value instanceof Date ? value : new Date(value));
 }
 
-/** Local calendar date YYYY-MM-DD (avoid UTC toISOString day skew). */
+/** Calendar date YYYY-MM-DD in IST. */
 function localDateISO(value = new Date()) {
+  if (value == null) return todayIstDate();
+  if (value instanceof Date) return toIstDateString(value) || todayIstDate();
+  const s = String(value).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  return toIstDateString(s) || todayIstDate();
+}
+
+/** IST hour label HH:00 for a Date. */
+function istHourLabel(value) {
   const d = value instanceof Date ? value : new Date(value);
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const hour = new Intl.DateTimeFormat('en-GB', {
+    timeZone: IST_TZ,
+    hour: '2-digit',
+    hour12: false,
+  }).format(d);
+  return `${hour === '24' ? '00' : hour}:00`;
+}
+
+/**
+ * Align to the start of the current IST hour as an absolute Date, then step by hours.
+ */
+function istHourFloor(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: IST_TZ,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const get = (type) => parts.find((p) => p.type === type)?.value;
+  let hour = get('hour');
+  if (hour === '24') hour = '00';
+  return parseIstTimestamp(`${get('year')}-${get('month')}-${get('day')} ${hour}:00:00`);
+}
+
+/** Normalize tblMachAvail rows so naive timestamps are treated as IST wall-clock. */
+function normalizeBreaksIst(rows) {
+  return (rows || []).map((b) => ({
+    ...b,
+    break_start: parseIstTimestamp(b.break_start) || b.break_start,
+    break_end: b.break_end == null ? null : parseIstTimestamp(b.break_end) || b.break_end,
+  }));
 }
 
 /**
@@ -872,9 +918,7 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
     });
   }
 
-  // Rolling availability — for "today" use last 12 wall-clock hours;
-  // for a historical dashboard date cover that full calendar day (12×2h buckets)
-  // so morning downtime (Hydraulic Press / Furnace) is not dropped.
+  // Rolling availability in IST — today: last 12 IST hours; historical date: full IST day (12×2h).
   const todayStr = localDateISO();
   const uniqueAssetIds = [...new Set(allAssetIds)];
   const isHistorical = prodDate < todayStr;
@@ -883,13 +927,14 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
   let bucketMs;
   let bucketPlanned;
   if (isHistorical) {
-    const [y, mo, d] = String(prodDate).split('-').map(Number);
-    rollingStart = new Date(y, mo - 1, d, 0, 0, 0, 0);
-    rollingEnd = new Date(y, mo - 1, d + 1, 0, 0, 0, 0);
+    rollingStart = parseIstTimestamp(`${prodDate} 00:00:00`);
+    rollingEnd = new Date(rollingStart.getTime() + 24 * 60 * 60 * 1000);
     bucketMs = 2 * 60 * 60 * 1000;
     bucketPlanned = 120;
   } else {
-    rollingEnd = new Date();
+    const hourFloor = istHourFloor(new Date());
+    // End of current IST hour
+    rollingEnd = new Date(hourFloor.getTime() + 60 * 60 * 1000);
     rollingStart = new Date(rollingEnd.getTime() - 12 * 60 * 60 * 1000);
     bucketMs = 60 * 60 * 1000;
     bucketPlanned = 60;
@@ -898,11 +943,13 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
   let rollingBreaks = [];
   try {
     rollingBreaks = uniqueAssetIds.length
-      ? await loadBreaks(
-        orgId,
-        uniqueAssetIds,
-        formatLocalSqlTimestamp(rollingStart),
-        formatLocalSqlTimestamp(rollingEnd),
+      ? normalizeBreaksIst(
+        await loadBreaks(
+          orgId,
+          uniqueAssetIds,
+          formatLocalSqlTimestamp(rollingStart),
+          formatLocalSqlTimestamp(rollingEnd),
+        ),
       )
       : [];
   } catch (_) {
@@ -910,18 +957,8 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
   }
 
   for (let i = 0; i < 12; i += 1) {
-    let bucketStart;
-    let bucketEnd;
-    if (isHistorical) {
-      bucketStart = new Date(rollingStart.getTime() + i * bucketMs);
-      bucketEnd = new Date(bucketStart.getTime() + bucketMs);
-    } else {
-      bucketEnd = new Date(rollingEnd);
-      bucketEnd.setMinutes(0, 0, 0);
-      bucketEnd.setSeconds(0, 0);
-      bucketEnd.setHours(bucketEnd.getHours() - (11 - i) + 1);
-      bucketStart = new Date(bucketEnd.getTime() - bucketMs);
-    }
+    const bucketStart = new Date(rollingStart.getTime() + i * bucketMs);
+    const bucketEnd = new Date(bucketStart.getTime() + bucketMs);
     const machineCount = Math.max(uniqueAssetIds.length, 1);
     let downSum = 0;
     for (const assetId of uniqueAssetIds) {
@@ -935,7 +972,8 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
     const avail = oee.availabilityPercent(bucketPlanned, avgDown);
     oee12h.push({
       hour: bucketStart.toISOString(),
-      label: `${String(bucketStart.getHours()).padStart(2, '0')}:00`,
+      label: istHourLabel(bucketStart),
+      timezone: 'IST',
       oee: oee.round2(avail),
       availability: oee.round2(avail),
       downtime_minutes: oee.round2(avgDown),
