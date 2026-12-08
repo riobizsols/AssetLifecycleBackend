@@ -706,24 +706,25 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
           LIMIT 50`,
         [[...new Set(allAssetIds)]],
       );
-      // Prefer currently-exceeded rules; fall back to recent readings only if none are latched
-      const mapped = cbm.rows.map((r) => ({
-        cbm_id: r.cbm_id,
-        asset_id: r.asset_id,
-        asset_name: r.asset_name,
-        tag_full_path: r.tag_full_path,
-        value: r.last_value,
-        operator: r.operator,
-        value1: r.value1,
-        value2: r.value2,
-        condition: r.condition,
-        is_met: !!r.is_met,
-        severity: r.is_met ? 'alert' : 'ok',
-        evaluated_on: r.last_evaluated_on,
-      }));
-      const exceeded = mapped.filter((r) => r.is_met);
-      topAlerts = (exceeded.length ? exceeded : mapped.filter((r) => r.value != null)).slice(0, 8);
-      metByAsset = new Set(exceeded.map((r) => r.asset_id));
+      // Only currently exceeded rules — never pad with OK history (mobile treated those as active)
+      topAlerts = cbm.rows
+        .filter((r) => !!r.is_met)
+        .slice(0, 8)
+        .map((r) => ({
+          cbm_id: r.cbm_id,
+          asset_id: r.asset_id,
+          asset_name: r.asset_name,
+          tag_full_path: r.tag_full_path,
+          value: r.last_value,
+          operator: r.operator,
+          value1: r.value1,
+          value2: r.value2,
+          condition: r.condition,
+          is_met: true,
+          severity: 'alert',
+          evaluated_on: r.last_evaluated_on,
+        }));
+      metByAsset = new Set(topAlerts.map((r) => r.asset_id));
 
       try {
         const logs = await getDb().query(
