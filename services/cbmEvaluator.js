@@ -12,6 +12,42 @@ const inspectionModel = require('../models/inspectionScheduleModel');
 const operationalCache = require('../utils/operationalCache');
 const { todayIstDate } = require('../utils/istTime');
 
+/** Fire-and-forget mobile push when a CBM condition first exceeds. */
+const notifyCbmExceedMobile = async (rule, orgId, note, raw) => {
+  try {
+    const fcmService = require('./fcmService');
+    let assetName = rule.asset_name || '';
+    if (!assetName && rule.asset_id) {
+      const { rows } = await getDb().query(
+        `SELECT text AS asset_name FROM "tblAssets" WHERE asset_id = $1 LIMIT 1`,
+        [rule.asset_id],
+      );
+      assetName = rows[0]?.asset_name || rule.asset_id;
+    }
+    assetName = assetName || 'Machine';
+    const title = `Production alert: ${assetName}`;
+    const body = (note || `${rule.tag_name || 'Tag'} exceeded`).slice(0, 180);
+    await fcmService.sendNotificationToOrgUsers({
+      orgId,
+      title,
+      body,
+      notificationType: 'cbm_alert',
+      data: {
+        notification_type: 'cbm_alert',
+        type: 'cbm_alert',
+        cbm_id: rule.cbm_id || '',
+        asset_id: rule.asset_id || '',
+        asset_name: assetName,
+        tag_full_path: rule.tag_full_path || '',
+        value: raw == null ? '' : String(raw),
+        route: '/production/dashboard',
+      },
+    });
+  } catch (err) {
+    console.error(`[CBM] mobile notify failed for ${rule.cbm_id}:`, err.message || err);
+  }
+};
+
 const getDb = () => getDbFromContext();
 
 const CBM_MAINT_TYPE_TEXT = 'CBM Maintenance';
@@ -285,6 +321,10 @@ exports.evaluateReadings = async (serverId, orgId, readings) => {
       outcome: outcome.status,
       triggerRef: outcome.status === 'created' ? outcome.ref : null,
     });
+    if (latched) {
+      // First exceed → push to mobile (Production Dashboard). Do not re-notify on still_met.
+      notifyCbmExceedMobile(rule, orgId, note, raw).catch(() => {});
+    }
     if (outcome.status === 'created') {
       // Inspection / maintenance lists are cached per org
       operationalCache.invalidateOrgCaches(orgId).catch(() => {});
