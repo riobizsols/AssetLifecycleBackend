@@ -61,38 +61,50 @@ const toBoolean = (raw) => {
 };
 
 const conditionMet = (rule, raw) => {
-  const family = opcModel.operatorFamily(rule.data_type);
+  // Infer family from operator when data_type is missing/mismatched so we still clear latches.
+  let family = opcModel.operatorFamily(rule.data_type);
+  const op = String(rule.operator || '');
+  if (family === 'STRING' && ['>', '>=', '<', '<=', '=', '!=', 'BETWEEN', 'OUTSIDE'].includes(op)) {
+    family = 'NUMERIC';
+  }
+  if (family === 'STRING' && (op === 'IS_TRUE' || op === 'IS_FALSE')) {
+    family = 'BOOLEAN';
+  }
+
   if (family === 'BOOLEAN') {
     const b = toBoolean(raw);
     if (b === null) return null;
-    return rule.operator === 'IS_TRUE' ? b : !b;
+    return op === 'IS_TRUE' ? b : !b;
   }
   if (family === 'NUMERIC') {
     const v = Number(raw);
     const a = Number(rule.value1);
     const b = Number(rule.value2);
     if (!Number.isFinite(v)) return null;
-    switch (rule.operator) {
+    switch (op) {
       case '>': return v > a;
       case '>=': return v >= a;
       case '<': return v < a;
       case '<=': return v <= a;
       case '=': return v === a;
       case '!=': return v !== a;
-      case 'BETWEEN': return v >= a && v <= b;
-      case 'OUTSIDE': return v < a || v > b;
+      case 'BETWEEN': return Number.isFinite(a) && Number.isFinite(b) && v >= a && v <= b;
+      case 'OUTSIDE': return Number.isFinite(a) && Number.isFinite(b) && (v < a || v > b);
       default: return null;
     }
   }
   const s = String(raw);
   const target = String(rule.value1 ?? '');
-  switch (rule.operator) {
+  switch (op) {
     case 'EQUALS': return s.toLowerCase() === target.toLowerCase();
     case 'NOT_EQUALS': return s.toLowerCase() !== target.toLowerCase();
     case 'CONTAINS': return s.toLowerCase().includes(target.toLowerCase());
     default: return null;
   }
 };
+
+/** Exported for unit tests / dashboard heal. */
+exports.conditionMet = conditionMet;
 
 const getCbmMaintTypeId = async (orgId) => {
   const { rows } = await getDb().query(
@@ -228,70 +240,96 @@ exports.clearAlertsForCompletedWork = async ({ ref, orgId }) => {
   return cleared;
 };
 
+const clearLatchRow = async (row, orgId) => {
+  await getDb().query(
+    `UPDATE "tblCbm"
+        SET is_met = false,
+            last_trigger_ref = NULL,
+            last_evaluated_on = NOW(),
+            changed_on = NOW(),
+            changed_by = 'CBM'
+      WHERE cbm_id = $1`,
+    [row.cbm_id],
+  );
+  try {
+    await productionModel.closeCbmBreak({
+      asset_id: row.asset_id,
+      org_id: row.org_id || orgId,
+      cbm_id: row.cbm_id,
+    });
+  } catch (_) {
+    /* ignore */
+  }
+  return row;
+};
+
 /**
- * Heal stuck is_met flags where linked AMS / WFAMSH / AIS is already closed or missing.
+ * Heal stuck is_met flags:
+ * 1) last_value no longer meets the condition (reading back to normal)
+ * 2) linked AMS / WFAMSH / AIS already closed/missing
  * Called from the production dashboard so UI recovers even if Matrikon is idle.
  */
 exports.healStaleLatches = async ({ orgId, assetIds } = {}) => {
   if (!orgId || !Array.isArray(assetIds) || !assetIds.length) return [];
   const { rows } = await getDb().query(
-    `SELECT cbm_id, asset_id, org_id, last_trigger_ref, action_type
+    `SELECT r.cbm_id, r.asset_id, r.org_id, r.last_trigger_ref, r.action_type,
+            r.operator, r.value1, r.value2, r.last_value, r.is_met,
+            t.data_type
+       FROM "tblCbm" r
+       LEFT JOIN "tblCompTags" ct ON ct.ct_id = r.ct_id
+       LEFT JOIN "tblOpcTags" t ON t.tag_id = ct.tag_id
+      WHERE r.org_id = $1
+        AND r.asset_id = ANY($2::text[])
+        AND COALESCE(r.is_met, false) = true
+        AND COALESCE(r.int_status, 1) = 1`,
+    [orgId, [...new Set(assetIds)]],
+  );
+  const cleared = [];
+  for (const rule of rows) {
+    // Primary: if last reading is back to normal, drop the alert immediately
+    if (rule.last_value != null && rule.last_value !== '') {
+      const met = conditionMet(rule, rule.last_value);
+      if (met === false) {
+        cleared.push(await clearLatchRow(rule, orgId));
+        continue;
+      }
+    }
+
+    // Secondary: linked maintenance/inspection already finished
+    if (rule.last_trigger_ref) {
+      let open = false;
+      try {
+        open = await hasOpenCbmWork(rule, orgId);
+      } catch (_) {
+        open = true;
+      }
+      if (!open) {
+        cleared.push(await clearLatchRow(rule, orgId));
+      }
+    }
+  }
+
+  // Orphan latches (no trigger ref) older than 24h
+  const { rows: orphans } = await getDb().query(
+    `SELECT cbm_id, asset_id, org_id
        FROM "tblCbm"
       WHERE org_id = $1
         AND asset_id = ANY($2::text[])
         AND COALESCE(is_met, false) = true
         AND COALESCE(int_status, 1) = 1
-        AND last_trigger_ref IS NOT NULL`,
-    [orgId, [...new Set(assetIds)]],
-  );
-  const cleared = [];
-  for (const rule of rows) {
-    let open = false;
-    try {
-      open = await hasOpenCbmWork(rule, orgId);
-    } catch (_) {
-      open = true;
-    }
-    if (open) continue;
-    const result = await opcModel.clearLatchByTriggerRef({ ref: rule.last_trigger_ref, orgId });
-    for (const row of result) {
-      try {
-        await productionModel.closeCbmBreak({
-          asset_id: row.asset_id,
-          org_id: row.org_id || orgId,
-          cbm_id: row.cbm_id,
-        });
-      } catch (_) {
-        /* ignore */
-      }
-      cleared.push(row);
-    }
-  }
-  // Also clear latches with no trigger ref that have been sitting for > 24h without re-eval
-  // (orphan latch — maintenance may have been deleted). Keep recent ones.
-  const { rows: orphans } = await getDb().query(
-    `UPDATE "tblCbm"
-        SET is_met = false, last_evaluated_on = NOW(), changed_on = NOW(), changed_by = 'CBM'
-      WHERE org_id = $1
-        AND asset_id = ANY($2::text[])
-        AND COALESCE(is_met, false) = true
-        AND COALESCE(int_status, 1) = 1
         AND last_trigger_ref IS NULL
-        AND (last_evaluated_on IS NULL OR last_evaluated_on < NOW() - INTERVAL '24 hours')
-      RETURNING cbm_id, asset_id, org_id`,
+        AND (last_evaluated_on IS NULL OR last_evaluated_on < NOW() - INTERVAL '24 hours')`,
     [orgId, [...new Set(assetIds)]],
   );
   for (const row of orphans) {
-    try {
-      await productionModel.closeCbmBreak({
-        asset_id: row.asset_id,
-        org_id: row.org_id || orgId,
-        cbm_id: row.cbm_id,
-      });
-    } catch (_) {
-      /* ignore */
-    }
-    cleared.push(row);
+    if (cleared.some((c) => c.cbm_id === row.cbm_id)) continue;
+    cleared.push(await clearLatchRow(row, orgId));
+  }
+
+  if (cleared.length) {
+    console.log(
+      `[CBM] healStaleLatches cleared ${cleared.length}: ${cleared.map((r) => r.cbm_id).join(', ')}`,
+    );
   }
   return cleared;
 };
