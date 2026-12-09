@@ -24,10 +24,20 @@ function resolvePeriodBounds(period, dateFrom, dateTo) {
   const m = now.getMonth();
   const today = isoDate(now);
 
+  if (period === 'upcoming_15') {
+    const end = new Date(now);
+    end.setDate(end.getDate() + 15);
+    // from = today for the forward window; open overdue rows are included separately
+    return {
+      from: today,
+      to: isoDate(end),
+      label: 'Next 15 days (incl. overdue)',
+      includeOverdue: true,
+    };
+  }
   if (period === 'upcoming_30') {
     const end = new Date(now);
     end.setDate(end.getDate() + 30);
-    // from = today for the forward window; open overdue rows are included separately
     return {
       from: today,
       to: isoDate(end),
@@ -435,7 +445,7 @@ async function getScheduleRows({
 async function getUpcomingMaintenanceScheduleReport({
   orgId,
   assetTypeIds = [],
-  period = 'upcoming_90',
+  period = 'upcoming_15',
   dateFrom = null,
   dateTo = null,
   branchId = null,

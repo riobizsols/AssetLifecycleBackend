@@ -22,7 +22,7 @@ const getSlowNonMoving = async (req, res) => {
     if (!orgId) return res.status(401).json({ error: 'Unauthorized' });
     const data = await sparePartManagementModel.getSlowNonMovingInventory({
       orgId,
-      thresholdDays: req.query.threshold_days || req.query.thresholdDays || 180,
+      thresholdDays: req.query.threshold_days || req.query.thresholdDays || 60,
       poNumber: req.query.po_number || req.query.poNumber || null,
       invoiceNumber: req.query.invoice_number || req.query.invoiceNumber || null,
       branchId: req.user?.branch_id || null,

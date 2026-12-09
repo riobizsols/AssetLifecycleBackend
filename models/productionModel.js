@@ -521,21 +521,23 @@ exports.dayWiseReport = async ({ orgId, from, to, assetId, lineId } = {}) => {
     ? shifts.reduce((sum, s) => sum + oee.shiftDurationMinutes(s.shift_start_time, s.shift_end_time), 0)
     : 8 * 60;
 
-  // Use local calendar bounds — toISOString() shifts IST evenings out of the query window
+  // IST calendar bounds as naive SQL timestamps (session TZ = Asia/Kolkata)
   const dayStart = `${fromDate} 00:00:00`;
-  const endBound = new Date(`${toDate}T00:00:00`);
-  endBound.setDate(endBound.getDate() + 1);
-  const dayEndExclusive = formatLocalSqlTimestamp(endBound);
-  const breaks = await loadBreaks(orgId, assetIds, dayStart, dayEndExclusive);
+  const toParts = String(toDate).slice(0, 10).split('-').map(Number);
+  const nextUtc = new Date(Date.UTC(toParts[0], toParts[1] - 1, toParts[2] + 1));
+  const dayEndExclusive = `${nextUtc.getUTCFullYear()}-${String(nextUtc.getUTCMonth() + 1).padStart(2, '0')}-${String(nextUtc.getUTCDate()).padStart(2, '0')} 00:00:00`;
+  const breaks = normalizeBreaksIst(
+    await loadBreaks(orgId, assetIds, dayStart, dayEndExclusive),
+  );
 
   const days = [];
-  const cursor = new Date(`${fromDate}T00:00:00`);
-  const last = new Date(`${toDate}T00:00:00`);
-  while (cursor <= last) {
-    const y = cursor.getFullYear();
-    const m = String(cursor.getMonth() + 1).padStart(2, '0');
-    const d = String(cursor.getDate()).padStart(2, '0');
-    const dateStr = `${y}-${m}-${d}`;
+  const cursorParts = String(fromDate).slice(0, 10).split('-').map(Number);
+  const lastParts = String(toDate).slice(0, 10).split('-').map(Number);
+  let cursorUtc = Date.UTC(cursorParts[0], cursorParts[1] - 1, cursorParts[2]);
+  const lastUtc = Date.UTC(lastParts[0], lastParts[1] - 1, lastParts[2]);
+  while (cursorUtc <= lastUtc) {
+    const cur = new Date(cursorUtc);
+    const dateStr = `${cur.getUTCFullYear()}-${String(cur.getUTCMonth() + 1).padStart(2, '0')}-${String(cur.getUTCDate()).padStart(2, '0')}`;
     const win = oee.dayWindow(dateStr);
 
     const perAsset = assets.map((asset) => {
@@ -555,14 +557,16 @@ exports.dayWiseReport = async ({ orgId, from, to, assetId, lineId } = {}) => {
     const avgAvail = perAsset.length
       ? perAsset.reduce((s, r) => s + r.availability, 0) / perAsset.length
       : 0;
+    const dayDown = perAsset.reduce((s, r) => s + (Number(r.downtime_minutes) || 0), 0);
 
     days.push({
       date: dateStr,
       planned_minutes: oee.round2(plannedPerDay),
+      downtime_minutes: oee.round2(dayDown),
       daywise_availability: oee.round2(avgAvail),
       assets: perAsset,
     });
-    cursor.setDate(cursor.getDate() + 1);
+    cursorUtc += 24 * 60 * 60 * 1000;
   }
 
   return { from: fromDate, to: toDate, planned_minutes_per_day: plannedPerDay, rows: days };
@@ -588,11 +592,13 @@ exports.shiftWiseReport = async ({ orgId, date, assetId, lineId } = {}) => {
     if (!maxEnd || w.window.end > maxEnd) maxEnd = w.window.end;
   }
   const breaks = minStart && maxEnd
-    ? await loadBreaks(
-      orgId,
-      assetIds,
-      formatLocalSqlTimestamp(minStart),
-      formatLocalSqlTimestamp(maxEnd),
+    ? normalizeBreaksIst(
+      await loadBreaks(
+        orgId,
+        assetIds,
+        formatLocalSqlTimestamp(minStart),
+        formatLocalSqlTimestamp(maxEnd),
+      ),
     )
     : [];
 
@@ -613,12 +619,14 @@ exports.shiftWiseReport = async ({ orgId, date, assetId, lineId } = {}) => {
     const avgAvail = perAsset.length
       ? perAsset.reduce((s, r) => s + r.availability, 0) / perAsset.length
       : 0;
+    const shiftDown = perAsset.reduce((s, r) => s + (Number(r.downtime_minutes) || 0), 0);
     return {
       shift_id: shift.shift_id,
       shift_name: shift.shift_name,
       shift_start_time: shift.shift_start_time,
       shift_end_time: shift.shift_end_time,
       planned_minutes: oee.round2(planned),
+      downtime_minutes: oee.round2(shiftDown),
       shiftwise_availability: oee.round2(avgAvail),
       assets: perAsset,
     };
@@ -681,11 +689,13 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
   }
 
   const breaks = window
-    ? await loadBreaks(
-      orgId,
-      [...new Set(allAssetIds)],
-      formatLocalSqlTimestamp(window.start),
-      formatLocalSqlTimestamp(window.end),
+    ? normalizeBreaksIst(
+      await loadBreaks(
+        orgId,
+        [...new Set(allAssetIds)],
+        formatLocalSqlTimestamp(window.start),
+        formatLocalSqlTimestamp(window.end),
+      ),
     )
     : [];
 
