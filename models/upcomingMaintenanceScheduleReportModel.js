@@ -1,8 +1,11 @@
 /**
  * Upcoming Maintenance Schedule Report
  * All AMS rows for the selected period with derived schedule / coverage status.
+ *
+ * Calendar comparisons use IST so UTC Docker hosts match Facility Maintenance Report.
  */
 const { getDbFromContext } = require('../utils/dbContext');
+const { todayIstDate, toIstDateString } = require('../utils/istTime');
 
 const getDb = () => getDbFromContext();
 
@@ -10,47 +13,44 @@ function pad(n) {
   return String(n).padStart(2, '0');
 }
 
-function isoDate(d) {
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+/** Add days to an IST calendar YYYY-MM-DD without server-local TZ skew. */
+function addDaysIso(iso, days) {
+  const [y, m, d] = String(iso).slice(0, 10).split('-').map(Number);
+  const utc = new Date(Date.UTC(y, m - 1, d + Number(days)));
+  return `${utc.getUTCFullYear()}-${pad(utc.getUTCMonth() + 1)}-${pad(utc.getUTCDate())}`;
 }
 
-function lastDayOfMonth(year, monthIndex) {
-  return new Date(year, monthIndex + 1, 0);
+function lastDayOfMonthIso(year, monthIndex) {
+  // monthIndex 0-based; day 0 of next month = last day of this month
+  const utc = new Date(Date.UTC(year, monthIndex + 1, 0));
+  return `${utc.getUTCFullYear()}-${pad(utc.getUTCMonth() + 1)}-${pad(utc.getUTCDate())}`;
 }
 
 function resolvePeriodBounds(period, dateFrom, dateTo) {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = now.getMonth();
-  const today = isoDate(now);
+  const today = todayIstDate();
+  const [y, m] = today.split('-').map(Number); // m = 1-12
+  const monthIndex = m - 1;
 
   if (period === 'upcoming_15') {
-    const end = new Date(now);
-    end.setDate(end.getDate() + 15);
-    // from = today for the forward window; open overdue rows are included separately
     return {
       from: today,
-      to: isoDate(end),
+      to: addDaysIso(today, 15),
       label: 'Next 15 days (incl. overdue)',
       includeOverdue: true,
     };
   }
   if (period === 'upcoming_30') {
-    const end = new Date(now);
-    end.setDate(end.getDate() + 30);
     return {
       from: today,
-      to: isoDate(end),
+      to: addDaysIso(today, 30),
       label: 'Next 30 days (incl. overdue)',
       includeOverdue: true,
     };
   }
   if (period === 'upcoming_90') {
-    const end = new Date(now);
-    end.setDate(end.getDate() + 90);
     return {
       from: today,
-      to: isoDate(end),
+      to: addDaysIso(today, 90),
       label: 'Next 90 days (incl. overdue)',
       includeOverdue: true,
     };
@@ -62,14 +62,15 @@ function resolvePeriodBounds(period, dateFrom, dateTo) {
     return { from: `${y - 1}-01-01`, to: `${y - 1}-12-31`, label: `Last year (${y - 1})` };
   }
   if (period === 'current_month') {
-    const from = `${y}-${pad(m + 1)}-01`;
-    const to = isoDate(lastDayOfMonth(y, m));
+    const from = `${y}-${pad(m)}-01`;
+    const to = lastDayOfMonthIso(y, monthIndex);
     return { from, to, label: `Current month (${from.slice(0, 7)})` };
   }
   if (period === 'last_month') {
-    const prev = new Date(y, m - 1, 1);
-    const from = isoDate(prev);
-    const to = isoDate(lastDayOfMonth(prev.getFullYear(), prev.getMonth()));
+    const prevMonthIndex = monthIndex === 0 ? 11 : monthIndex - 1;
+    const prevYear = monthIndex === 0 ? y - 1 : y;
+    const from = `${prevYear}-${pad(prevMonthIndex + 1)}-01`;
+    const to = lastDayOfMonthIso(prevYear, prevMonthIndex);
     return { from, to, label: `Last month (${from.slice(0, 7)})` };
   }
 
@@ -162,21 +163,19 @@ function deriveScheduleStatus(row) {
   if (status === 'CO') return 'Completed';
   if (status === 'CA') return 'Cancelled';
 
-  const scheduleDate = row.act_maint_st_date ? new Date(row.act_maint_st_date) : null;
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  if (scheduleDate && !Number.isNaN(scheduleDate.getTime())) {
-    scheduleDate.setHours(0, 0, 0, 0);
-  }
+  // Compare IST calendar days (same basis as Facility Maintenance Report CURRENT_DATE)
+  const todayStr = todayIstDate();
+  const scheduleStr = toIstDateString(row.act_maint_st_date);
 
   const isRescheduled =
     row.pl_sch_date &&
     row.act_maint_st_date &&
-    String(row.pl_sch_date).slice(0, 10) !== String(row.act_maint_st_date).slice(0, 10);
+    String(toIstDateString(row.pl_sch_date) || '').slice(0, 10) !==
+      String(scheduleStr || '').slice(0, 10);
 
-  if (scheduleDate && !Number.isNaN(scheduleDate.getTime())) {
-    if (scheduleDate.getTime() < today.getTime()) return 'Overdue';
-    if (scheduleDate.getTime() === today.getTime()) return 'Due Today';
+  if (scheduleStr) {
+    if (scheduleStr < todayStr) return 'Overdue';
+    if (scheduleStr === todayStr) return 'Due Today';
   }
 
   if (isRescheduled || status === 'RE') return 'Rescheduled';
