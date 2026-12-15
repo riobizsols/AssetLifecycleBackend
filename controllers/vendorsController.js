@@ -31,7 +31,7 @@ exports.getAllVendors = async (req, res) => {
     const { orgId } = getEffectiveListContext(req);
     const org_id = orgId || req.user.org_id;
     
-    // Optional: filter by supply type (product-based or service-based) via tblVendorProdService + tblProdServs.ps_type
+    // Optional: filter by supply type (product/service flag on vendor OR linked prod_serv ps_type)
     const type = req.query.type ? String(req.query.type).toLowerCase() : '';
     const serviceOnly = req.query.serviceOnly === 'true' || req.query.serviceOnly === '1';
     const { data: vendors } = await operationalCache.cachedList(

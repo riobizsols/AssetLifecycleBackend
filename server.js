@@ -247,6 +247,8 @@ app.use("/api/orgs", orgRoutes);
 app.use("/api/acm", acmRoutes);
 app.use("/api/properties", propertiesRoutes);
 app.use("/api/breakdown-reason-codes", breakdownReasonCodesRoutes);
+app.use("/api/item-brands", require("./routes/itemBrandRoutes"));
+app.use("/api/items-master", require("./routes/itemsMasterRoutes"));
 app.use("/api/maintenance-frequencies", maintenanceFrequencyRoutes);
 app.use("/api/inspection", inspectionRoutes);
 app.use("/api/inspection-approval", require("./routes/inspectionApprovalRoutes"));
