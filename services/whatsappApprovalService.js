@@ -276,14 +276,28 @@ async function applyMaintenanceAction({ orgId, user, approval, action, comments 
   return result?.message || 'Maintenance rejected.';
 }
 
+function alreadyActedMessage(status, attemptedAction) {
+  const decided =
+    status === 'approved' ? 'approved' : status === 'rejected' ? 'denied' : status;
+  const other =
+    attemptedAction === 'APPROVE'
+      ? 'Approve is no longer available'
+      : 'Deny is no longer available';
+  return `This request was already ${decided}. Only one decision is allowed — ${other}.`;
+}
+
 async function applyApproval({ user, parsed, comments }) {
   const approval = await loadPendingApproval({ token: parsed.token, userId: user.user_id });
-  if (!approval) throw new Error('No pending WhatsApp approval was found');
+  if (!approval) {
+    throw new Error(
+      'No pending approval found. If you already tapped Approve or Deny, that decision is final and the other button cannot be used.',
+    );
+  }
   if (approval.user_id && approval.user_id !== user.user_id) {
     throw new Error('This approval belongs to a different user');
   }
   if (approval.status !== 'pending') {
-    throw new Error(`This approval was already ${approval.status}`);
+    throw new Error(alreadyActedMessage(approval.status, parsed.action));
   }
   if (approval.expires_on && new Date(approval.expires_on) < new Date()) {
     await getDb().query(
@@ -293,32 +307,69 @@ async function applyApproval({ user, parsed, comments }) {
     throw new Error('This approval link has expired. Open the app to act on it.');
   }
 
-  const orgId = approval.org_id || user.org_id;
+  // Lock this token immediately so a second Approve/Deny tap cannot run in parallel
+  const nextStatus = parsed.action === 'APPROVE' ? 'approved' : 'rejected';
+  const claimed = await getDb().query(
+    `UPDATE "tblWhatsAppApprovals"
+        SET status = $1, acted_on = CURRENT_TIMESTAMP
+      WHERE token = $2 AND status = 'pending'
+      RETURNING *`,
+    [nextStatus, approval.token],
+  );
+  if (!claimed.rows[0]) {
+    const latest = await getDb().query(
+      `SELECT status FROM "tblWhatsAppApprovals" WHERE token = $1 LIMIT 1`,
+      [approval.token],
+    );
+    throw new Error(alreadyActedMessage(latest.rows[0]?.status || 'processed', parsed.action));
+  }
+
+  const locked = claimed.rows[0];
+  const orgId = locked.org_id || user.org_id;
   let message;
-  if (approval.kind === 'inspection') {
-    message = await applyInspectionAction({
-      orgId,
-      user,
-      approval,
-      action: parsed.action,
-      comments,
-    });
-  } else {
-    message = await applyMaintenanceAction({
-      orgId,
-      user,
-      approval,
-      action: parsed.action,
-      comments,
-    });
+  try {
+    if (locked.kind === 'demo') {
+      message =
+        parsed.action === 'APPROVE'
+          ? 'Maintenance approved (WhatsApp demo).'
+          : 'Maintenance denied (WhatsApp demo).';
+    } else if (locked.kind === 'inspection') {
+      message = await applyInspectionAction({
+        orgId,
+        user,
+        approval: locked,
+        action: parsed.action,
+        comments,
+      });
+    } else {
+      message = await applyMaintenanceAction({
+        orgId,
+        user,
+        approval: locked,
+        action: parsed.action,
+        comments,
+      });
+    }
+  } catch (err) {
+    // Roll back lock so a genuine retry is possible if workflow apply failed
+    await getDb().query(
+      `UPDATE "tblWhatsAppApprovals"
+          SET status = 'pending', acted_on = NULL, result_message = NULL
+        WHERE token = $1 AND status = $2`,
+      [locked.token, nextStatus],
+    );
+    throw err;
   }
 
   await getDb().query(
     `UPDATE "tblWhatsAppApprovals"
-     SET status = $1, result_message = $2, acted_on = CURRENT_TIMESTAMP
-     WHERE token = $3`,
-    [parsed.action === 'APPROVE' ? 'approved' : 'rejected', message, approval.token],
+        SET result_message = $1
+      WHERE token = $2`,
+    [message, locked.token],
   );
+
+  // First tap only: confirm the decision. Do not mention the other button yet —
+  // that warning is sent only when they try to act a second time.
   return message;
 }
 

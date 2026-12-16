@@ -2,15 +2,15 @@ const crypto = require('crypto');
 const { getDbFromContext } = require('../utils/dbContext');
 const { ensureWhatsAppSchema } = require('../utils/ensureWhatsAppSchema');
 const { normalizeWhatsAppPhone, maskWhatsAppPhone } = require('../utils/whatsappPhone');
+const {
+  resolveWhatsAppTemplateName,
+  buildTemplateBodyParams,
+  APPROVAL_TEMPLATE_TYPES,
+} = require('../utils/whatsappTemplateMap');
 const whatsappCloud = require('./whatsappCloudService');
 const { registerFromRequestContext } = require('./tenantWhatsAppRegistryService');
 
-const APPROVAL_TYPES = new Set([
-  'workflow_approval',
-  'breakdown_approval',
-  'workflow_rejection_reverted',
-  'inspection_approval',
-]);
+const APPROVAL_TYPES = APPROVAL_TEMPLATE_TYPES;
 
 const MAINTENANCE_KINDS = new Set([
   'workflow_approval',
@@ -36,14 +36,72 @@ async function getUserWhatsAppProfile(userId) {
   const dbPool = getDb();
   await ensureWhatsAppSchema(dbPool);
   const result = await dbPool.query(
-    `SELECT user_id, org_id, emp_int_id, full_name, phone, email,
-            whatsapp_phone, whatsapp_opted_in, whatsapp_opted_on
-     FROM "tblUsers"
-     WHERE user_id = $1
+    `SELECT u.user_id, u.org_id, u.emp_int_id, u.full_name, u.email,
+            COALESCE(
+              NULLIF(BTRIM(u.whatsapp_phone), ''),
+              NULLIF(BTRIM(u.phone), ''),
+              NULLIF(BTRIM(e.phone_number), '')
+            ) AS phone,
+            u.whatsapp_phone,
+            u.whatsapp_opted_in,
+            u.whatsapp_opted_on
+     FROM "tblUsers" u
+     LEFT JOIN "tblEmployees" e ON e.emp_int_id = u.emp_int_id
+     WHERE u.user_id = $1
      LIMIT 1`,
     [userId],
   );
   return result.rows[0] || null;
+}
+
+/**
+ * On login: copy the user's stored phone (user/employee) into WhatsApp fields
+ * and auto-enable alerts so workflow mediators get messages without a settings UI.
+ */
+async function syncWhatsAppPhoneOnLogin(userId, dbPool = null) {
+  if (!userId) return null;
+  const pool = dbPool || getDb();
+  await ensureWhatsAppSchema(pool);
+
+  const result = await pool.query(
+    `SELECT u.user_id, u.org_id, u.phone, u.whatsapp_phone, u.whatsapp_opted_in,
+            e.phone_number AS employee_phone
+     FROM "tblUsers" u
+     LEFT JOIN "tblEmployees" e ON e.emp_int_id = u.emp_int_id
+     WHERE u.user_id = $1
+     LIMIT 1`,
+    [userId],
+  );
+  const row = result.rows[0];
+  if (!row) return null;
+
+  const rawPhone =
+    row.whatsapp_phone || row.phone || row.employee_phone || null;
+  const phone = normalizeWhatsAppPhone(rawPhone);
+  if (!phone) {
+    return { userId, synced: false, reason: 'No phone on user/employee record' };
+  }
+
+  await pool.query(
+    `UPDATE "tblUsers"
+     SET whatsapp_phone = $1,
+         whatsapp_opted_in = true,
+         whatsapp_opted_on = COALESCE(whatsapp_opted_on, CURRENT_TIMESTAMP)
+     WHERE user_id = $2`,
+    [phone, userId],
+  );
+
+  try {
+    await registerFromRequestContext({
+      phone,
+      userId,
+      orgId: row.org_id,
+    });
+  } catch (regErr) {
+    console.warn('[WhatsApp] registry sync on login skipped:', regErr.message);
+  }
+
+  return { userId, synced: true, phone: maskWhatsAppPhone(phone) };
 }
 
 async function isWhatsAppEnabledForType(userId, notificationType) {
@@ -132,14 +190,23 @@ async function sendToUser({ userId, title, body, data = {}, notificationType }) 
       return { success: false, reason: 'WhatsApp Cloud API is not configured' };
     }
 
-    const profile = await getUserWhatsAppProfile(userId);
+    let profile = await getUserWhatsAppProfile(userId);
     if (!profile) return { success: false, reason: 'User not found' };
-    if (!profile.whatsapp_opted_in) {
-      return { success: false, reason: 'WhatsApp not opted in' };
-    }
 
-    const phone = normalizeWhatsAppPhone(profile.whatsapp_phone || profile.phone);
-    if (!phone) return { success: false, reason: 'No WhatsApp number on file' };
+    // Auto-enable from stored login/user phone — no separate WhatsApp settings step
+    let phone = normalizeWhatsAppPhone(profile.whatsapp_phone || profile.phone);
+    if (!phone) {
+      return { success: false, reason: 'No WhatsApp number on file' };
+    }
+    if (!profile.whatsapp_opted_in || !profile.whatsapp_phone) {
+      try {
+        await syncWhatsAppPhoneOnLogin(userId);
+        profile = await getUserWhatsAppProfile(userId);
+        phone = normalizeWhatsAppPhone(profile?.whatsapp_phone || profile?.phone || phone);
+      } catch (syncErr) {
+        console.warn('[WhatsApp] auto sync before send failed:', syncErr.message);
+      }
+    }
 
     const enabled = await isWhatsAppEnabledForType(userId, notificationType);
     if (!enabled) return { success: false, reason: 'WhatsApp disabled for this notification type' };
@@ -159,15 +226,36 @@ async function sendToUser({ userId, title, body, data = {}, notificationType }) 
 
     const templateLang = process.env.WHATSAPP_TEMPLATE_LANG || 'en';
     let result;
-    let templateName = null;
+    let templateName = resolveWhatsAppTemplateName(notificationType);
+
+    const builtParams = buildTemplateBodyParams(templateName, {
+      user_name: data.user_name || profile.full_name,
+      full_name: profile.full_name,
+      name: data.user_name || profile.full_name,
+      asset_name: data.asset_name || data.assetName,
+      spare_part_name:
+        data.spare_part_name || data.description || data.spc_id || data.part_code,
+      detail: data.detail || data.organization_name || data.org_name || messageBody,
+      title: messageTitle,
+      body: messageBody,
+      job_role: data.job_role || data.role_name || data.approver_role || data.role,
+      role_name: data.role_name || data.job_role || data.approver_role,
+      planned_date: data.planned_date || data.plannedDate || data.due_date || data.date,
+      reason: data.reason || data.rejection_reason || data.return_reason,
+      rejector_name: data.rejector_name || data.rejected_by || data.approver_name,
+    });
+
+    const templatePayload = {
+      to: phone,
+      templateName,
+      languageCode: templateLang,
+      bodyParams: builtParams.positional || [],
+      namedBodyParams: builtParams.named || null,
+    };
 
     if (isApproval && token) {
-      templateName = process.env.WHATSAPP_TEMPLATE_APPROVAL || 'alm_workflow_approval';
       result = await whatsappCloud.sendTemplateMessage({
-        to: phone,
-        templateName,
-        languageCode: templateLang,
-        bodyParams: [data.asset_name || messageTitle, messageBody],
+        ...templatePayload,
         buttonPayloads: [`APPROVE:${token}`, `DENY:${token}`],
       });
       if (!result.success) {
@@ -188,13 +276,7 @@ async function sendToUser({ userId, title, body, data = {}, notificationType }) 
         });
       }
     } else {
-      templateName = process.env.WHATSAPP_TEMPLATE_NOTIFICATION || 'alm_notification';
-      result = await whatsappCloud.sendTemplateMessage({
-        to: phone,
-        templateName,
-        languageCode: templateLang,
-        bodyParams: [messageTitle, messageBody],
-      });
+      result = await whatsappCloud.sendTemplateMessage(templatePayload);
       if (!result.success) {
         result = await whatsappCloud.sendTextMessage({
           to: phone,
@@ -308,6 +390,8 @@ module.exports = {
   sendToUser,
   getUserWhatsAppProfile,
   upsertProfile,
+  syncWhatsAppPhoneOnLogin,
   listMessages,
   isWhatsAppEnabledForType,
+  logMessage,
 };
