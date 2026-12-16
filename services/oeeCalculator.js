@@ -129,6 +129,40 @@ function downtimeMinutesInWindow(breaks, windowStart, windowEnd) {
   return Math.max(0, totalMs / 60000);
 }
 
+/** Count downtime intervals that overlap a window (each interval = one failure). */
+function failureCountInWindow(breaks, windowStart, windowEnd) {
+  if (!Array.isArray(breaks) || !windowStart || !windowEnd) return 0;
+  let count = 0;
+  for (const b of breaks) {
+    if (!b?.break_start) continue;
+    const end = b.break_end || new Date();
+    if (overlapMinutes(b.break_start, end, windowStart, windowEnd) > 0) count += 1;
+  }
+  return count;
+}
+
+/**
+ * Cap a calendar/shift window end at `now` so incomplete days never include future hours.
+ * Past windows stay full; future windows collapse to zero length.
+ */
+function capWindowAtNow(windowStart, windowEnd, now = new Date()) {
+  const start = new Date(windowStart);
+  const end = new Date(windowEnd);
+  const nowTs = now instanceof Date ? now : new Date(now);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+    return { start, end: start, elapsedMinutes: 0 };
+  }
+  const cappedEnd = nowTs < end ? nowTs : end;
+  if (cappedEnd <= start) {
+    return { start, end: start, elapsedMinutes: 0 };
+  }
+  return {
+    start,
+    end: cappedEnd,
+    elapsedMinutes: (cappedEnd.getTime() - start.getTime()) / 60000,
+  };
+}
+
 function availabilityPercent(plannedMinutes, downtimeMinutes) {
   const planned = Number(plannedMinutes) || 0;
   if (planned <= 0) return 0;
@@ -157,6 +191,46 @@ function oeePercent(availability, performance, quality) {
   const p = (Number(performance) || 0) / 100;
   const q = (Number(quality) || 0) / 100;
   return clampPct(a * p * q * 100);
+}
+
+/**
+ * Mean Time Between Failures (minutes).
+ * MTBF = total actual operating time / total number of failures
+ * Returns null when there are no failures (undefined / N/A).
+ */
+function mtbfMinutes(operatingMinutes, failureCount) {
+  const failures = Number(failureCount) || 0;
+  if (failures <= 0) return null;
+  const operating = Math.max(0, Number(operatingMinutes) || 0);
+  return round2(operating / failures);
+}
+
+/**
+ * MTBF calendar window for 24/7 operating-time basis.
+ * - Completed past days: full 24h each
+ * - Incomplete "today" (or any range ending in the future): only up to `now` — no future hours
+ *
+ * @returns {{ winStart: Date, winEnd: Date, elapsedMinutes: number }}
+ */
+function mtbfElapsedWindow(fromDate, toDate, now = new Date()) {
+  const from = String(fromDate || '').slice(0, 10);
+  const to = String(toDate || from).slice(0, 10);
+  const winStart = new Date(`${from}T00:00:00`);
+  const endOfToExclusive = new Date(`${to}T00:00:00`);
+  endOfToExclusive.setDate(endOfToExclusive.getDate() + 1);
+
+  const nowTs = now instanceof Date ? now : new Date(now);
+  // Cap at current time so an open "To = today" day never includes future hours
+  const winEnd = nowTs < endOfToExclusive ? nowTs : endOfToExclusive;
+
+  if (Number.isNaN(winStart.getTime()) || Number.isNaN(winEnd.getTime()) || winEnd <= winStart) {
+    return { winStart, winEnd: winStart, elapsedMinutes: 0 };
+  }
+  return {
+    winStart,
+    winEnd,
+    elapsedMinutes: (winEnd.getTime() - winStart.getTime()) / 60000,
+  };
 }
 
 function computeOeeBundle({
@@ -193,9 +267,13 @@ module.exports = {
   dayWindow,
   overlapMinutes,
   downtimeMinutesInWindow,
+  failureCountInWindow,
+  capWindowAtNow,
   availabilityPercent,
   performancePercent,
   qualityPercent,
   oeePercent,
+  mtbfMinutes,
+  mtbfElapsedWindow,
   computeOeeBundle,
 };

@@ -22,9 +22,10 @@ function getConfigStatus() {
     accessTokenSet: Boolean(process.env.WHATSAPP_ACCESS_TOKEN),
     appSecretSet: Boolean(process.env.WHATSAPP_APP_SECRET),
     webhookVerifyTokenSet: Boolean(process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN),
-    templateNotification: process.env.WHATSAPP_TEMPLATE_NOTIFICATION || 'alm_notification',
-    templateApproval: process.env.WHATSAPP_TEMPLATE_APPROVAL || 'alm_workflow_approval',
+    templateNotification: process.env.WHATSAPP_TEMPLATE_NOTIFICATION || 'alm_account',
+    templateApproval: process.env.WHATSAPP_TEMPLATE_APPROVAL || 'maintainence_approval',
     templateLang: process.env.WHATSAPP_TEMPLATE_LANG || 'en',
+
   };
 }
 
@@ -85,12 +86,29 @@ function textParams(values) {
   }));
 }
 
-async function sendTemplateMessage({ to, templateName, languageCode, bodyParams = [], buttonPayloads = [] }) {
+function namedTextParams(namedValues) {
+  return (namedValues || []).map((entry) => ({
+    type: 'text',
+    parameter_name: String(entry.name || entry.parameter_name || 'name'),
+    text: String(entry.text == null || entry.text === '' ? '-' : entry.text).slice(0, 1024),
+  }));
+}
+
+async function sendTemplateMessage({
+  to,
+  templateName,
+  languageCode,
+  bodyParams = [],
+  namedBodyParams = null,
+  buttonPayloads = [],
+}) {
   const phone = normalizeWhatsAppPhone(to);
   if (!phone) return { success: false, reason: 'Invalid WhatsApp phone number' };
 
   const components = [];
-  if (bodyParams.length) {
+  if (namedBodyParams && namedBodyParams.length) {
+    components.push({ type: 'body', parameters: namedTextParams(namedBodyParams) });
+  } else if (bodyParams.length) {
     components.push({ type: 'body', parameters: textParams(bodyParams) });
   }
   buttonPayloads.forEach((payload, index) => {
@@ -160,6 +178,67 @@ async function markMessageRead(wamid) {
   });
 }
 
+/**
+ * Upload a binary document to WhatsApp Cloud media API.
+ * @param {{ buffer: Buffer, mimeType: string, filename: string }} input
+ */
+async function uploadMedia({ buffer, mimeType, filename }) {
+  if (!isConfigured()) {
+    return { success: false, reason: 'WhatsApp Cloud API is not configured' };
+  }
+  if (!buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) {
+    return { success: false, reason: 'Empty media buffer' };
+  }
+  if (!mimeType) {
+    return { success: false, reason: 'Missing media mime type' };
+  }
+
+  const form = new FormData();
+  form.append('messaging_product', 'whatsapp');
+  form.append('type', mimeType);
+  form.append(
+    'file',
+    new Blob([buffer], { type: mimeType }),
+    String(filename || 'document').slice(0, 200),
+  );
+
+  const url = `https://graph.facebook.com/${graphVersion()}/${process.env.WHATSAPP_PHONE_NUMBER_ID}/media`;
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${process.env.WHATSAPP_ACCESS_TOKEN}`,
+    },
+    body: form,
+  });
+  const json = await response.json().catch(() => ({}));
+  if (!response.ok || json.error || !json.id) {
+    const message = json.error?.message || `WhatsApp media upload HTTP ${response.status}`;
+    return { success: false, status: response.status, error: json.error || json, message };
+  }
+  return { success: true, mediaId: json.id, data: json };
+}
+
+/**
+ * Send a previously uploaded document to a WhatsApp recipient.
+ */
+async function sendDocumentMessage({ to, mediaId, filename, caption }) {
+  const phone = normalizeWhatsAppPhone(to);
+  if (!phone) return { success: false, reason: 'Invalid WhatsApp phone number' };
+  if (!mediaId) return { success: false, reason: 'Missing WhatsApp media id' };
+
+  return graphPost(`${process.env.WHATSAPP_PHONE_NUMBER_ID}/messages`, {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to: phone,
+    type: 'document',
+    document: {
+      id: mediaId,
+      filename: String(filename || 'document').slice(0, 240),
+      ...(caption ? { caption: String(caption).slice(0, 1024) } : {}),
+    },
+  });
+}
+
 module.exports = {
   isConfigured,
   getConfigStatus,
@@ -169,4 +248,6 @@ module.exports = {
   sendTextMessage,
   sendInteractiveButtons,
   markMessageRead,
+  uploadMedia,
+  sendDocumentMessage,
 };

@@ -84,6 +84,7 @@ const sendWarrantyPushNotification = async ({
   body,
   notifyId,
   assetId,
+  assetName,
   isExpired,
 }) => {
   const notificationType = isExpired ? "warranty_expired" : "warranty_expiry";
@@ -96,6 +97,7 @@ const sendWarrantyPushNotification = async ({
       body,
       data: {
         asset_id: assetId,
+        asset_name: assetName || assetId,
         notify_id: notifyId,
         notification_type: notificationType,
         type: notificationType,
@@ -299,6 +301,7 @@ const createWarrantyNotificationsForAsset = async ({ assetId, orgId }) => {
         body,
         notifyId,
         assetId,
+        assetName: asset.text || asset.asset_id,
         isExpired: phase.isExpired,
       });
     }

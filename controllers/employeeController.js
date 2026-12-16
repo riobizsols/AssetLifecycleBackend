@@ -4,6 +4,7 @@ const operationalCache = require('../utils/operationalCache');
 const userJobRoleModel = require("../models/userJobRoleModel");
 const { sendWelcomeEmail, sendRoleAssignmentEmail } = require("../utils/mailer");
 const { getDbFromContext } = require("../utils/dbContext");
+const fcmService = require("../services/fcmService");
 
 // Helper function to get organization name from employee's department
 const getOrganizationNameFromEmployee = async (emp_int_id) => {
@@ -317,6 +318,26 @@ const assignRoleToEmployee = async (req, res) => {
                     console.log('📧 Sending role assignment email...');
                     const emailResult = await sendRoleAssignmentEmail(userDetails.rows[0], roleDetails.rows, orgName);
                     console.log('📧 Role assignment email result:', emailResult);
+                    const roleUserId = userDetails.rows[0]?.user_id || existingUser.user_id;
+                    if (roleUserId) {
+                        const roleNames = (roleDetails.rows || [])
+                            .map((r) => r.job_role_name || r.text)
+                            .filter(Boolean)
+                            .join(', ');
+                        await fcmService.sendNotificationToUser({
+                            userId: roleUserId,
+                            title: 'Role assigned',
+                            body: roleNames
+                                ? `You have been assigned: ${roleNames}`
+                                : `You have been assigned a new role in ${orgName}`,
+                            data: {
+                                user_name: userDetails.rows[0]?.full_name || '',
+                                detail: roleNames || orgName,
+                                type: 'role_assigned',
+                            },
+                            notificationType: 'role_assigned',
+                        });
+                    }
                 } else {
                     // New user - send welcome email with credentials and roles
                     console.log('📧 Sending welcome email...');
@@ -328,6 +349,21 @@ const assignRoleToEmployee = async (req, res) => {
                         console.log('📧 User data for welcome email:', userData);
                         const emailResult = await sendWelcomeEmail(userData, roleDetails.rows, orgName);
                         console.log('📧 Welcome email result:', emailResult);
+                        const accountUserId = userData.user_id || newUser.user_id;
+                        if (accountUserId) {
+                            await fcmService.sendNotificationToUser({
+                                userId: accountUserId,
+                                title: 'ALM account created',
+                                body: `Your ALM account for ${orgName} has been created.`,
+                                data: {
+                                    user_name: userData.full_name || '',
+                                    name: userData.full_name || '',
+                                    detail: orgName,
+                                    type: 'account',
+                                },
+                                notificationType: 'account',
+                            });
+                        }
                     } else {
                         console.log('❌ No newUser or generatedPassword found, cannot send welcome email');
                     }

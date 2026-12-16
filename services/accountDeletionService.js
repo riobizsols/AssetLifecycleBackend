@@ -770,6 +770,57 @@ async function dropTenantDatabaseWithProgress(dbName, requestId) {
   });
 }
 
+/**
+ * Send alm_org_deleted WhatsApp to opted-in tenant users before the DB is dropped.
+ */
+async function notifyOrgDeletedViaWhatsApp({ orgId, orgName, subdomain }) {
+  const whatsappCloud = require('./whatsappCloudService');
+  if (!whatsappCloud.isConfigured()) {
+    logger.log('[AccountDeletion] WhatsApp not configured — skip org_deleted template');
+    return { sent: 0, skipped: true };
+  }
+
+  const { getTenantPool } = require('./tenantService');
+  const whatsappNotificationService = require('./whatsappNotificationService');
+  const pool = await getTenantPool(orgId);
+  const usersRes = await pool.query(
+    `SELECT user_id, full_name
+     FROM "tblUsers"
+     WHERE COALESCE(int_status, 1) = 1
+       AND COALESCE(whatsapp_opted_in, false) = true
+       AND (
+         NULLIF(BTRIM(COALESCE(whatsapp_phone, '')), '') IS NOT NULL
+         OR NULLIF(BTRIM(COALESCE(phone, '')), '') IS NOT NULL
+       )`,
+  );
+
+  let sent = 0;
+  for (const user of usersRes.rows) {
+    try {
+      const result = await whatsappNotificationService.sendToUser({
+        userId: user.user_id,
+        title: 'Organization deleted',
+        body: `The ALM organization ${orgName}${subdomain ? ` (${subdomain})` : ''} has been permanently deleted.`,
+        data: {
+          user_name: user.full_name,
+          organization_name: orgName,
+          org_name: orgName,
+          detail: orgName,
+        },
+        notificationType: 'org_deleted',
+      });
+      if (result?.success) sent += 1;
+    } catch (err) {
+      logger.warn(
+        `[AccountDeletion] WhatsApp org_deleted failed for ${user.user_id}: ${err.message}`,
+      );
+    }
+  }
+
+  logger.log(`[AccountDeletion] WhatsApp org_deleted sent to ${sent}/${usersRes.rows.length} users`);
+  return { sent, total: usersRes.rows.length };
+}
+
 async function runDeletionJob(requestId, confirmationToken) {
   if (activeDeletionJobs.has(requestId)) return;
   activeDeletionJobs.add(requestId);
@@ -842,6 +893,19 @@ async function runDeletionJob(requestId, confirmationToken) {
         at: new Date().toISOString(),
       })}`,
     );
+
+    // WhatsApp org_deleted must run before DROP DATABASE (tenant user phones live in tenant DB).
+    try {
+      await notifyOrgDeletedViaWhatsApp({
+        orgId: row.org_id,
+        orgName: row.org_name || row.subdomain || row.org_id,
+        subdomain: row.subdomain,
+      });
+    } catch (waErr) {
+      logger.warn(
+        `[AccountDeletion] WhatsApp org_deleted notification skipped: ${waErr.message}`,
+      );
+    }
 
     try {
       await dropTenantDatabaseWithProgress(row.db_name, requestId);
