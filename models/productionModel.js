@@ -270,7 +270,48 @@ exports.listMachAvail = async ({ orgId, assetId, from, to } = {}) => {
   }
   sql += ` ORDER BY m.break_start DESC`;
   const { rows } = await getDb().query(sql, params);
-  return rows;
+
+  // MTBF per asset (24/7 calendar basis):
+  // - Past completed days: full 24h
+  // - Today / incomplete end day: only up to current time (no future hours)
+  // MTBF = (elapsed − downtime) / failures
+  const fromDate = from ? String(from).slice(0, 10) : localDateISO();
+  const toDate = to ? String(to).slice(0, 10) : fromDate;
+  const { winStart, winEnd, elapsedMinutes } = oee.mtbfElapsedWindow(fromDate, toDate, new Date());
+
+  const byAsset = new Map();
+  for (const row of rows) {
+    const id = row.asset_id;
+    if (!byAsset.has(id)) byAsset.set(id, []);
+    byAsset.get(id).push(row);
+  }
+
+  const mtbfByAsset = new Map();
+  for (const [id, assetRows] of byAsset.entries()) {
+    const failures = assetRows.length;
+    const downtime = oee.downtimeMinutesInWindow(assetRows, winStart, winEnd);
+    const operating = Math.max(0, elapsedMinutes - downtime);
+    const mtbf = oee.mtbfMinutes(operating, failures);
+    mtbfByAsset.set(id, {
+      mtbf_minutes: mtbf,
+      mtbf_operating_minutes: oee.round2(operating),
+      mtbf_failures: failures,
+      mtbf_elapsed_minutes: oee.round2(elapsedMinutes),
+      mtbf_planned_minutes: oee.round2(elapsedMinutes),
+      mtbf_downtime_minutes: oee.round2(downtime),
+    });
+  }
+
+  return rows.map((row) => ({
+    ...row,
+    ...(mtbfByAsset.get(row.asset_id) || {
+      mtbf_minutes: null,
+      mtbf_operating_minutes: null,
+      mtbf_failures: 0,
+      mtbf_planned_minutes: null,
+      mtbf_downtime_minutes: null,
+    }),
+  }));
 };
 
 exports.createMachAvail = async ({ asset_id, break_start, break_end, reason, org_id, user_id, source_ref }) => {
@@ -482,6 +523,7 @@ exports.dayWiseReport = async ({ orgId, from, to, assetId, lineId } = {}) => {
   const dayEndExclusive = formatLocalSqlTimestamp(endBound);
   const breaks = await loadBreaks(orgId, assetIds, dayStart, dayEndExclusive);
 
+  const now = new Date();
   const days = [];
   const cursor = new Date(`${fromDate}T00:00:00`);
   const last = new Date(`${toDate}T00:00:00`);
@@ -491,11 +533,19 @@ exports.dayWiseReport = async ({ orgId, from, to, assetId, lineId } = {}) => {
     const d = String(cursor.getDate()).padStart(2, '0');
     const dateStr = `${y}-${m}-${d}`;
     const win = oee.dayWindow(dateStr);
+    // Availability still uses full planned day; MTBF elapsed caps today at now
+    const mtbfWin = oee.capWindowAtNow(win.start, win.end, now);
 
     const perAsset = assets.map((asset) => {
       const assetBreaks = breaks.filter((b) => b.asset_id === asset.asset_id);
       const downtime = oee.downtimeMinutesInWindow(assetBreaks, win.start, win.end);
       const availability = oee.availabilityPercent(plannedPerDay, downtime);
+
+      const mtbfDowntime = oee.downtimeMinutesInWindow(assetBreaks, mtbfWin.start, mtbfWin.end);
+      const failures = oee.failureCountInWindow(assetBreaks, mtbfWin.start, mtbfWin.end);
+      const operating = Math.max(0, mtbfWin.elapsedMinutes - mtbfDowntime);
+      const mtbf = oee.mtbfMinutes(operating, failures);
+
       return {
         asset_id: asset.asset_id,
         asset_name: asset.asset_name,
@@ -503,6 +553,11 @@ exports.dayWiseReport = async ({ orgId, from, to, assetId, lineId } = {}) => {
         downtime_minutes: oee.round2(downtime),
         available_minutes: oee.round2(Math.max(0, plannedPerDay - downtime)),
         availability: oee.round2(availability),
+        mtbf_minutes: mtbf,
+        mtbf_operating_minutes: oee.round2(operating),
+        mtbf_failures: failures,
+        mtbf_elapsed_minutes: oee.round2(mtbfWin.elapsedMinutes),
+        mtbf_downtime_minutes: oee.round2(mtbfDowntime),
       };
     });
 

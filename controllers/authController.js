@@ -286,6 +286,33 @@ const login = async (req, res) => {
             }
         }));
 
+        // Sync user/employee phone → WhatsApp auto-alerts for workflow mediators
+        if (!isRioAdmin && loginUser.user_id) {
+            setImmediate(() => {
+                try {
+                    const whatsappNotificationService = require('../services/whatsappNotificationService');
+                    whatsappNotificationService
+                        .syncWhatsAppPhoneOnLogin(loginUser.user_id, dbPool)
+                        .then((syncResult) => {
+                            if (syncResult?.synced) {
+                                console.log(
+                                    `[AuthController] WhatsApp phone synced for ${loginUser.user_id}: ${syncResult.phone}`,
+                                );
+                            }
+                        })
+                        .catch((waErr) => {
+                            console.warn(
+                                `[AuthController] WhatsApp phone sync skipped: ${waErr.message}`,
+                            );
+                        });
+                } catch (waRequireErr) {
+                    console.warn(
+                        `[AuthController] WhatsApp sync unavailable: ${waRequireErr.message}`,
+                    );
+                }
+            });
+        }
+
         let tenantName = null;
         let tenantDatabase = null;
         const registryOrgId = isTenant && orgId ? String(orgId).toUpperCase().trim() : null;

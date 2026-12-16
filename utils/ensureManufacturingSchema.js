@@ -85,6 +85,7 @@ const CREATE_STATEMENTS = [
       cat_code     character varying(50) NOT NULL,
       cat_name     character varying(100) NOT NULL,
       active       boolean DEFAULT true,
+      expiry       character varying(20),
       org_id       character varying(50),
       ${AUDIT_COLUMNS}
     )`,
@@ -93,6 +94,7 @@ const CREATE_STATEMENTS = [
       subcat_id    character varying(50) PRIMARY KEY,
       subcat_name  character varying(100) NOT NULL,
       cat_id       character varying(50) NOT NULL,
+      active       boolean DEFAULT true,
       org_id       character varying(50),
       ${AUDIT_COLUMNS}
     )`,

@@ -307,11 +307,12 @@ class WorkflowNotificationService {
                 data: {
                     wfaiisd_id: wfaiisd_id || '',
                     wfaiish_id: wfaiish_id || '',
-                    notification_type: 'inspection_rejection',
+                    asset_name: workflowInfo.asset_name || '',
+                    notification_type: 'inspection_returned',
                     branch_id: workflowInfo.branch_id || ''
                 },
                 jobRoleId: job_role_id, // Send to this role
-                notificationType: 'inspection_approval',
+                notificationType: 'inspection_returned',
                 branchId: workflowInfo.branch_id || null
              };
              

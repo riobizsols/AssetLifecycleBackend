@@ -85,6 +85,7 @@ const sendExpiryPushNotification = async ({
   body,
   notifyId,
   assetId,
+  assetName,
   isExpired,
 }) => {
   const notificationType = isExpired ? "asset_expired" : "asset_expiry";
@@ -97,6 +98,7 @@ const sendExpiryPushNotification = async ({
       body,
       data: {
         asset_id: assetId,
+        asset_name: assetName || assetId,
         notify_id: notifyId,
         notification_type: notificationType,
         type: notificationType,
@@ -268,6 +270,7 @@ const createExpiryNotificationsForAsset = async ({ assetId, orgId }) => {
         body,
         notifyId,
         assetId,
+        assetName: asset.text || asset.asset_id,
         isExpired: phase.isExpired,
       });
     }

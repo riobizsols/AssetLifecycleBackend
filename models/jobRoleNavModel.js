@@ -7,6 +7,7 @@ const {
 const { ensureMissingReportNav } = require('../utils/ensureMissingReportNav');
 const { ensureUtilityNav } = require('../utils/ensureUtilityNav');
 const { ensureConsumablesNav } = require('../utils/ensureConsumablesNav');
+const { ensureInventoryNav } = require('../utils/ensureInventoryNav');
 
 // Helper function to get database connection (tenant pool or default)
 const getDb = () => getDbFromContext();
@@ -230,6 +231,11 @@ const getUserNavigation = async (user_id, platform = 'D') => {
                     await ensureConsumablesNav(dbPool, orgId, 'JobRoleNav');
                 } catch (consumablesNavErr) {
                     console.warn(`[JobRoleNavModel] Consumables nav ensure failed: ${consumablesNavErr.message}`);
+                }
+                try {
+                    await ensureInventoryNav(dbPool, orgId, 'JobRoleNav');
+                } catch (inventoryNavErr) {
+                    console.warn(`[JobRoleNavModel] Inventory nav ensure failed: ${inventoryNavErr.message}`);
                 }
                 navEnsureAt.set(orgId, Date.now());
             }

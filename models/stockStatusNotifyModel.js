@@ -185,6 +185,8 @@ async function sendStockPush({ userId, title, body, notifyId, part, notification
       data: {
         notify_id: notifyId,
         spc_id: part.spc_id,
+        spare_part_name: part.description || part.spc_id,
+        description: part.description || part.spc_id,
         alert_status: part.alert_status,
         notification_type: notificationType,
         type: notificationType,
