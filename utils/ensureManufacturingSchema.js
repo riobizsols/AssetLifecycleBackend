@@ -53,6 +53,7 @@ const MANUFACTURING_TABLES = [
   'tblItemAttributes',
   'tblItemCatMap',
   'tblSuppliers',
+  'tblItemSupplierMap',
   'tblLocation',
   'tblPO',
   'tblPOItems',
@@ -174,9 +175,31 @@ const CREATE_STATEMENTS = [
     )`,
 
   `CREATE TABLE IF NOT EXISTS "tblSuppliers" (
-      supplier_id     character varying(50) PRIMARY KEY,
-      supplier_name   character varying(100) NOT NULL,
-      org_id          character varying(50),
+      supplier_id              character varying(50) PRIMARY KEY,
+      supplier_name            character varying(100) NOT NULL,
+      company_name             character varying(150),
+      address_line1            character varying(255),
+      address_line2            character varying(255),
+      city                     character varying(100),
+      state                    character varying(100),
+      pincode                  character varying(20),
+      company_email            character varying(150),
+      company_phone            character varying(50),
+      contact_person_name      character varying(100),
+      contact_person_email     character varying(150),
+      contact_person_number    character varying(50),
+      gst_number               character varying(50),
+      cin_number               character varying(50),
+      active                   boolean DEFAULT true,
+      org_id                   character varying(50),
+      ${AUDIT_COLUMNS}
+    )`,
+
+  `CREATE TABLE IF NOT EXISTS "tblItemSupplierMap" (
+      ism_id        character varying(50) PRIMARY KEY,
+      supplier_id   character varying(50) NOT NULL,
+      items_id      character varying(50) NOT NULL,
+      org_id        character varying(50),
       ${AUDIT_COLUMNS}
     )`,
 
@@ -454,6 +477,16 @@ const FOREIGN_KEYS = [
     name: 'fk_tblPO_supplier',
     sql: `ALTER TABLE "tblPO" ADD CONSTRAINT fk_tblPO_supplier
       FOREIGN KEY (supplier_id) REFERENCES "tblSuppliers"(supplier_id) ON UPDATE CASCADE ON DELETE RESTRICT`,
+  },
+  {
+    name: 'fk_tblItemSupplierMap_supplier',
+    sql: `ALTER TABLE "tblItemSupplierMap" ADD CONSTRAINT fk_tblItemSupplierMap_supplier
+      FOREIGN KEY (supplier_id) REFERENCES "tblSuppliers"(supplier_id) ON UPDATE CASCADE ON DELETE CASCADE`,
+  },
+  {
+    name: 'fk_tblItemSupplierMap_item',
+    sql: `ALTER TABLE "tblItemSupplierMap" ADD CONSTRAINT fk_tblItemSupplierMap_item
+      FOREIGN KEY (items_id) REFERENCES "tblItemsMaster"(items_id) ON UPDATE CASCADE ON DELETE CASCADE`,
   },
   {
     name: 'fk_tblPOItems_po',
