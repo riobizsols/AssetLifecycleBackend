@@ -4,7 +4,7 @@ const { formatIstTimestamp } = require('../utils/istTime');
 
 const getDb = () => getDbFromContext();
 
-const listMaps = async (orgId) => {
+const listMaps = async (orgId, itemId = null) => {
   const db = getDb();
   const { rows } = await db.query(
     `SELECT
@@ -18,8 +18,9 @@ const listMaps = async (orgId) => {
   LEFT JOIN "tblSubCat" s ON s.subcat_id = m.subcat_id
   LEFT JOIN "tblItemsMaster" i ON i.items_id = m.item_id
       WHERE ($1::text IS NULL OR m.org_id = $1 OR m.org_id IS NULL)
+        AND ($2::text IS NULL OR m.item_id = $2)
       ORDER BY c.cat_name ASC NULLS LAST, s.subcat_name ASC NULLS LAST, i.item_name ASC NULLS LAST`,
-    [orgId || null],
+    [orgId || null, itemId || null],
   );
   return rows;
 };

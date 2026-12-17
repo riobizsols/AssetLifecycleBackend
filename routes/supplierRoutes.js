@@ -6,6 +6,8 @@ const { protect } = require('../middlewares/authMiddleware');
 router.use(protect);
 
 router.get('/', ctrl.list);
+router.get('/by-item/:itemsId', ctrl.listForItem);
+router.put('/by-item/:itemsId', ctrl.setForItem);
 router.get('/:id', ctrl.getById);
 router.post('/', ctrl.create);
 router.put('/:id', ctrl.update);

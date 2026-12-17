@@ -138,3 +138,39 @@ exports.setItems = async (req, res) => {
     res.status(500).json({ success: false, error: error.message || 'Failed to update mappings' });
   }
 };
+
+exports.listForItem = async (req, res) => {
+  try {
+    await ensureSchema();
+    const itemsId = req.params.itemsId;
+    const data = await supplierModel.listSuppliersForItem(itemsId, orgOf(req));
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('supplier.listForItem', error);
+    res.status(500).json({
+      success: false,
+      error: error.message || 'Failed to list item suppliers',
+    });
+  }
+};
+
+exports.setForItem = async (req, res) => {
+  try {
+    await ensureSchema();
+    const supplierIds = Array.isArray(req.body?.supplier_ids) ? req.body.supplier_ids : [];
+    const data = await supplierModel.replaceSuppliersForItem(
+      req.params.itemsId,
+      supplierIds,
+      orgOf(req),
+      userOf(req),
+    );
+    operationalCache.invalidateOrgCaches(orgOf(req)).catch(() => {});
+    res.json({ success: true, data, message: 'Supplier mappings updated' });
+  } catch (error) {
+    console.error('supplier.setForItem', error);
+    res.status(500).json({
+      success: false,
+      error: error.message || 'Failed to update supplier mappings',
+    });
+  }
+};

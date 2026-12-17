@@ -271,7 +271,7 @@ async function generateCustomIdWithDb(dbPool, tableKey, padLength = 3) {
         'item_type': 'tblItemType',
         'item_man': 'tblItemManufacturers',
         'item_model': 'tblItemModel',
-        'uom': 'tblUOM',
+        'uom': 'tblUom',
         'attribute': 'tblAttributes',
         'item_attribute': 'tblItemAttributes',
         'item_cat_map': 'tblItemCatMap',

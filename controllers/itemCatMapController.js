@@ -7,8 +7,12 @@ const userOf = (req) => req.user?.user_id || req.user?.emp_int_id || null;
 exports.list = async (req, res) => {
   try {
     const orgId = orgOf(req);
-    const { data } = await operationalCache.cachedList(req, 'item-cat-map', 'list', () =>
-      itemCatMapModel.listMaps(orgId),
+    const itemId = req.query?.item_id || req.query?.items_id || null;
+    const { data } = await operationalCache.cachedList(
+      req,
+      'item-cat-map',
+      itemId ? `list:${itemId}` : 'list',
+      () => itemCatMapModel.listMaps(orgId, itemId),
     );
     res.json({ success: true, data });
   } catch (error) {

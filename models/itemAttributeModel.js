@@ -12,11 +12,11 @@ const listItemAttributes = async (orgId, itemsId = null) => {
         i.item_name,
         a.attribute_name,
         a.datatype,
-        u.uom_name
+        u.uom AS uom_name
        FROM "tblItemAttributes" ia
   LEFT JOIN "tblItemsMaster" i ON i.items_id = ia.items_id
   LEFT JOIN "tblAttributes" a ON a.attribute_id = ia.attribute_id
-  LEFT JOIN "tblUOM" u ON u.uom_id = ia.uom_id
+  LEFT JOIN "tblUom" u ON u.uom_id = ia.uom_id
       WHERE ($1::text IS NULL OR ia.org_id = $1 OR ia.org_id IS NULL)
         AND ($2::text IS NULL OR ia.items_id = $2)
       ORDER BY i.item_name ASC NULLS LAST, a.attribute_name ASC NULLS LAST`,
@@ -33,11 +33,11 @@ const getItemAttributeById = async (itemAttId, orgId) => {
         i.item_name,
         a.attribute_name,
         a.datatype,
-        u.uom_name
+        u.uom AS uom_name
        FROM "tblItemAttributes" ia
   LEFT JOIN "tblItemsMaster" i ON i.items_id = ia.items_id
   LEFT JOIN "tblAttributes" a ON a.attribute_id = ia.attribute_id
-  LEFT JOIN "tblUOM" u ON u.uom_id = ia.uom_id
+  LEFT JOIN "tblUom" u ON u.uom_id = ia.uom_id
       WHERE ia.item_att_id = $1
         AND ($2::text IS NULL OR ia.org_id = $2 OR ia.org_id IS NULL)
       LIMIT 1`,

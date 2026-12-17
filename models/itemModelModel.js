@@ -10,7 +10,11 @@ const listModels = async (orgId) => {
     `SELECT
         m.*,
         b.brand_name,
-        man.manufacturer_name
+        man.manufacturer_name,
+        (
+          SELECT COUNT(*)::int FROM "tblItemsMaster" i
+           WHERE i.item_model_id = m.item_model_id
+        ) AS items_used_count
        FROM "tblItemModel" m
   LEFT JOIN "tblItemBrand" b ON b.ibrand_id = m.ibrand_id
   LEFT JOIN "tblItemManufacturers" man ON man.item_man_id = m.item_man_id

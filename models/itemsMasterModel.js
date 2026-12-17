@@ -16,19 +16,37 @@ const listItems = async (orgId) => {
         b.brand_name,
         m.manufacturer_name,
         md.model_name,
-        u.uom_name,
-        bu.uom_name AS base_uom_name,
-        pu.uom_name AS purchase_uom_name,
-        su.uom_name AS stock_uom_name
+        u.uom AS uom_name,
+        bu.uom AS base_uom_name,
+        pu.uom AS purchase_uom_name,
+        su.uom AS stock_uom_name,
+        (
+          SELECT COUNT(*)::int FROM "tblItemAttributes" ia
+           WHERE ia.items_id = i.items_id
+        ) AS attribute_count,
+        (
+          SELECT COUNT(*)::int FROM "tblItemSupplierMap" ism
+           WHERE ism.items_id = i.items_id
+        ) AS supplier_count,
+        (
+          SELECT string_agg(x.cat_name, ', ')
+            FROM (
+              SELECT DISTINCT c.cat_name
+                FROM "tblItemCatMap" icm
+                LEFT JOIN "tblCategory" c ON c.cat_id = icm.cat_id
+               WHERE icm.item_id = i.items_id
+                 AND c.cat_name IS NOT NULL
+            ) x
+        ) AS category_summary
        FROM "tblItemsMaster" i
   LEFT JOIN "tblItemType" t ON t.item_tp_id = i.item_tp_id
   LEFT JOIN "tblItemBrand" b ON b.ibrand_id = i.ibrand_id
   LEFT JOIN "tblItemManufacturers" m ON m.item_man_id = i.item_man_id
   LEFT JOIN "tblItemModel" md ON md.item_model_id = i.item_model_id
-  LEFT JOIN "tblUOM" u ON u.uom_id = i.uom_id
-  LEFT JOIN "tblUOM" bu ON bu.uom_id = i.base_uom_id
-  LEFT JOIN "tblUOM" pu ON pu.uom_id = i.purchase_uom_id
-  LEFT JOIN "tblUOM" su ON su.uom_id = i.stock_uom_id
+  LEFT JOIN "tblUom" u ON u.uom_id = i.uom_id
+  LEFT JOIN "tblUom" bu ON bu.uom_id = i.base_uom_id
+  LEFT JOIN "tblUom" pu ON pu.uom_id = i.purchase_uom_id
+  LEFT JOIN "tblUom" su ON su.uom_id = i.stock_uom_id
       WHERE ($1::text IS NULL OR i.org_id = $1 OR i.org_id IS NULL)
       ORDER BY i.item_name ASC`,
     [orgId || null],
@@ -183,25 +201,54 @@ const createItemType = async ({ item_code, description, org_id, created_by }) =>
 
 const listUoms = async (orgId) => {
   const db = getDb();
-  const { rows } = await db.query(
-    `SELECT * FROM "tblUOM"
-      WHERE ($1::text IS NULL OR org_id = $1 OR org_id IS NULL)
-      ORDER BY uom_name ASC`,
-    [orgId || null],
-  );
-  return rows;
+  // Existing ALM master is "tblUom" (column: uom). Alias as uom_name for Items UI.
+  try {
+    const { rows } = await db.query(
+      `SELECT uom_id, uom AS uom_name, org_id
+         FROM "tblUom"
+        WHERE ($1::text IS NULL OR org_id = $1 OR org_id IS NULL)
+        ORDER BY uom ASC`,
+      [orgId || null],
+    );
+    return rows;
+  } catch (err) {
+    // Older tenants may not have org_id on tblUom
+    if (err.code === '42703') {
+      const { rows } = await db.query(
+        `SELECT uom_id, uom AS uom_name
+           FROM "tblUom"
+          ORDER BY uom ASC`,
+      );
+      return rows;
+    }
+    throw err;
+  }
 };
 
 const createUom = async ({ uom_name, org_id, created_by }) => {
   const db = getDb();
   const uom_id = await generateCustomId('uom', 3);
-  const now = formatIstTimestamp();
-  const { rows } = await db.query(
-    `INSERT INTO "tblUOM" (uom_id, uom_name, org_id, created_by, created_on, changed_by, changed_on)
-     VALUES ($1,$2,$3,$4,$5,$4,$5) RETURNING *`,
-    [uom_id, String(uom_name || '').trim(), org_id || null, created_by || null, now],
-  );
-  return rows[0];
+  const name = String(uom_name || '').trim();
+  try {
+    const { rows } = await db.query(
+      `INSERT INTO "tblUom" (uom_id, uom, org_id)
+       VALUES ($1, $2, $3)
+       RETURNING uom_id, uom AS uom_name, org_id`,
+      [uom_id, name, org_id || null],
+    );
+    return rows[0];
+  } catch (err) {
+    if (err.code === '42703') {
+      const { rows } = await db.query(
+        `INSERT INTO "tblUom" (uom_id, uom)
+         VALUES ($1, $2)
+         RETURNING uom_id, uom AS uom_name`,
+        [uom_id, name],
+      );
+      return rows[0];
+    }
+    throw err;
+  }
 };
 
 const listManufacturers = async (orgId) => {

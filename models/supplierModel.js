@@ -175,6 +175,40 @@ const listMappedItems = async (supplierId, orgId) => {
   return rows;
 };
 
+const listSuppliersForItem = async (itemsId, orgId) => {
+  const db = getDb();
+  const { rows } = await db.query(
+    `SELECT m.*, s.supplier_name, s.company_name, s.company_phone, s.city, s.active
+       FROM "tblItemSupplierMap" m
+  LEFT JOIN "tblSuppliers" s ON s.supplier_id = m.supplier_id
+      WHERE m.items_id = $1
+        AND ($2::text IS NULL OR m.org_id = $2 OR m.org_id IS NULL)
+      ORDER BY s.supplier_name ASC NULLS LAST`,
+    [itemsId, orgId || null],
+  );
+  return rows;
+};
+
+const replaceSuppliersForItem = async (itemsId, supplierIds, orgId, userId) => {
+  const db = getDb();
+  const ids = Array.isArray(supplierIds)
+    ? [...new Set(supplierIds.map((id) => String(id).trim()).filter(Boolean))]
+    : [];
+  await db.query(`DELETE FROM "tblItemSupplierMap" WHERE items_id = $1`, [itemsId]);
+  const created = [];
+  for (const supplier_id of ids) {
+    created.push(
+      await addItemMapping({
+        supplier_id,
+        items_id: itemsId,
+        org_id: orgId,
+        created_by: userId,
+      }),
+    );
+  }
+  return created;
+};
+
 const addItemMapping = async ({ supplier_id, items_id, org_id, created_by }) => {
   const db = getDb();
   const existing = await db.query(
@@ -235,6 +269,8 @@ module.exports = {
   updateSupplier,
   deleteSupplier,
   listMappedItems,
+  listSuppliersForItem,
+  replaceSuppliersForItem,
   addItemMapping,
   removeItemMapping,
   replaceItemMappings,
