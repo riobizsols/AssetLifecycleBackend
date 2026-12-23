@@ -12,6 +12,42 @@ const inspectionModel = require('../models/inspectionScheduleModel');
 const operationalCache = require('../utils/operationalCache');
 const { todayIstDate } = require('../utils/istTime');
 
+/** Fire-and-forget mobile push when a CBM condition first exceeds. */
+const notifyCbmExceedMobile = async (rule, orgId, note, raw) => {
+  try {
+    const fcmService = require('./fcmService');
+    let assetName = rule.asset_name || '';
+    if (!assetName && rule.asset_id) {
+      const { rows } = await getDb().query(
+        `SELECT text AS asset_name FROM "tblAssets" WHERE asset_id = $1 LIMIT 1`,
+        [rule.asset_id],
+      );
+      assetName = rows[0]?.asset_name || rule.asset_id;
+    }
+    assetName = assetName || 'Machine';
+    const title = `Production alert: ${assetName}`;
+    const body = (note || `${rule.tag_name || 'Tag'} exceeded`).slice(0, 180);
+    await fcmService.sendNotificationToOrgUsers({
+      orgId,
+      title,
+      body,
+      notificationType: 'cbm_alert',
+      data: {
+        notification_type: 'cbm_alert',
+        type: 'cbm_alert',
+        cbm_id: rule.cbm_id || '',
+        asset_id: rule.asset_id || '',
+        asset_name: assetName,
+        tag_full_path: rule.tag_full_path || '',
+        value: raw == null ? '' : String(raw),
+        route: '/production/dashboard',
+      },
+    });
+  } catch (err) {
+    console.error(`[CBM] mobile notify failed for ${rule.cbm_id}:`, err.message || err);
+  }
+};
+
 const getDb = () => getDbFromContext();
 
 const CBM_MAINT_TYPE_TEXT = 'CBM Maintenance';
@@ -25,38 +61,50 @@ const toBoolean = (raw) => {
 };
 
 const conditionMet = (rule, raw) => {
-  const family = opcModel.operatorFamily(rule.data_type);
+  // Infer family from operator when data_type is missing/mismatched so we still clear latches.
+  let family = opcModel.operatorFamily(rule.data_type);
+  const op = String(rule.operator || '');
+  if (family === 'STRING' && ['>', '>=', '<', '<=', '=', '!=', 'BETWEEN', 'OUTSIDE'].includes(op)) {
+    family = 'NUMERIC';
+  }
+  if (family === 'STRING' && (op === 'IS_TRUE' || op === 'IS_FALSE')) {
+    family = 'BOOLEAN';
+  }
+
   if (family === 'BOOLEAN') {
     const b = toBoolean(raw);
     if (b === null) return null;
-    return rule.operator === 'IS_TRUE' ? b : !b;
+    return op === 'IS_TRUE' ? b : !b;
   }
   if (family === 'NUMERIC') {
     const v = Number(raw);
     const a = Number(rule.value1);
     const b = Number(rule.value2);
     if (!Number.isFinite(v)) return null;
-    switch (rule.operator) {
+    switch (op) {
       case '>': return v > a;
       case '>=': return v >= a;
       case '<': return v < a;
       case '<=': return v <= a;
       case '=': return v === a;
       case '!=': return v !== a;
-      case 'BETWEEN': return v >= a && v <= b;
-      case 'OUTSIDE': return v < a || v > b;
+      case 'BETWEEN': return Number.isFinite(a) && Number.isFinite(b) && v >= a && v <= b;
+      case 'OUTSIDE': return Number.isFinite(a) && Number.isFinite(b) && (v < a || v > b);
       default: return null;
     }
   }
   const s = String(raw);
   const target = String(rule.value1 ?? '');
-  switch (rule.operator) {
+  switch (op) {
     case 'EQUALS': return s.toLowerCase() === target.toLowerCase();
     case 'NOT_EQUALS': return s.toLowerCase() !== target.toLowerCase();
     case 'CONTAINS': return s.toLowerCase().includes(target.toLowerCase());
     default: return null;
   }
 };
+
+/** Exported for unit tests / dashboard heal. */
+exports.conditionMet = conditionMet;
 
 const getCbmMaintTypeId = async (orgId) => {
   const { rows } = await getDb().query(
@@ -137,6 +185,153 @@ const createCbmMaintenance = async (rule, orgId, note) => {
     ams_id: result.ams_id || null,
     wfamsh_id: result.wfamsh_id || null,
   };
+};
+
+const findOpenCbmInspectionForRule = async (rule, orgId) => {
+  const ref = String(rule.last_trigger_ref || '').trim();
+  if (!ref) return null;
+  const { rows } = await getDb().query(
+    `SELECT ais_id AS ref FROM "tblAAT_Insp_Sch"
+      WHERE ais_id = $1 AND asset_id = $2 AND org_id = $3
+        AND COALESCE(status, '') NOT IN ('CO', 'CA', 'CF')
+     UNION ALL
+     SELECT wfaiish_id AS ref FROM "tblWFAATInspSch_H"
+      WHERE wfaiish_id = $1 AND asset_id = $2 AND org_id = $3
+        AND COALESCE(status, '') NOT IN ('CO', 'CA', 'CF')
+     LIMIT 1`,
+    [ref, rule.asset_id, orgId],
+  );
+  return rows[0]?.ref || null;
+};
+
+/** True when the work created for this latch is still open (maint or insp). */
+const hasOpenCbmWork = async (rule, orgId) => {
+  if (!rule.last_trigger_ref) return false;
+  if (rule.action_type === 'INSP') {
+    return !!(await findOpenCbmInspectionForRule(rule, orgId));
+  }
+  const maintTypeId = await getCbmMaintTypeId(orgId);
+  if (!maintTypeId) return false;
+  return !!(await findOpenCbmMaintenanceForRule(rule, orgId, maintTypeId));
+};
+
+/**
+ * Clear dashboard alert + open downtime for CBM rules linked to completed work.
+ * Safe to call from maintenance/inspection completion paths.
+ */
+exports.clearAlertsForCompletedWork = async ({ ref, orgId }) => {
+  const cleared = await opcModel.clearLatchByTriggerRef({ ref, orgId });
+  for (const row of cleared) {
+    try {
+      await productionModel.closeCbmBreak({
+        asset_id: row.asset_id,
+        org_id: row.org_id || orgId,
+        cbm_id: row.cbm_id,
+      });
+    } catch (err) {
+      console.error(`[CBM] close break after clear ${row.cbm_id}:`, err.message || err);
+    }
+  }
+  if (cleared.length) {
+    console.log(
+      `[CBM] Cleared ${cleared.length} alert(s) after work ${ref}: ${cleared.map((r) => r.cbm_id).join(', ')}`,
+    );
+  }
+  return cleared;
+};
+
+const clearLatchRow = async (row, orgId) => {
+  await getDb().query(
+    `UPDATE "tblCbm"
+        SET is_met = false,
+            last_trigger_ref = NULL,
+            last_evaluated_on = NOW(),
+            changed_on = NOW(),
+            changed_by = 'CBM'
+      WHERE cbm_id = $1`,
+    [row.cbm_id],
+  );
+  try {
+    await productionModel.closeCbmBreak({
+      asset_id: row.asset_id,
+      org_id: row.org_id || orgId,
+      cbm_id: row.cbm_id,
+    });
+  } catch (_) {
+    /* ignore */
+  }
+  return row;
+};
+
+/**
+ * Heal stuck is_met flags:
+ * 1) last_value no longer meets the condition (reading back to normal)
+ * 2) linked AMS / WFAMSH / AIS already closed/missing
+ * Called from the production dashboard so UI recovers even if Matrikon is idle.
+ */
+exports.healStaleLatches = async ({ orgId, assetIds } = {}) => {
+  if (!orgId || !Array.isArray(assetIds) || !assetIds.length) return [];
+  const { rows } = await getDb().query(
+    `SELECT r.cbm_id, r.asset_id, r.org_id, r.last_trigger_ref, r.action_type,
+            r.operator, r.value1, r.value2, r.last_value, r.is_met,
+            t.data_type
+       FROM "tblCbm" r
+       LEFT JOIN "tblCompTags" ct ON ct.ct_id = r.ct_id
+       LEFT JOIN "tblOpcTags" t ON t.tag_id = ct.tag_id
+      WHERE r.org_id = $1
+        AND r.asset_id = ANY($2::text[])
+        AND COALESCE(r.is_met, false) = true
+        AND COALESCE(r.int_status, 1) = 1`,
+    [orgId, [...new Set(assetIds)]],
+  );
+  const cleared = [];
+  for (const rule of rows) {
+    // Primary: if last reading is back to normal, drop the alert immediately
+    if (rule.last_value != null && rule.last_value !== '') {
+      const met = conditionMet(rule, rule.last_value);
+      if (met === false) {
+        cleared.push(await clearLatchRow(rule, orgId));
+        continue;
+      }
+    }
+
+    // Secondary: linked maintenance/inspection already finished
+    if (rule.last_trigger_ref) {
+      let open = false;
+      try {
+        open = await hasOpenCbmWork(rule, orgId);
+      } catch (_) {
+        open = true;
+      }
+      if (!open) {
+        cleared.push(await clearLatchRow(rule, orgId));
+      }
+    }
+  }
+
+  // Orphan latches (no trigger ref) older than 24h
+  const { rows: orphans } = await getDb().query(
+    `SELECT cbm_id, asset_id, org_id
+       FROM "tblCbm"
+      WHERE org_id = $1
+        AND asset_id = ANY($2::text[])
+        AND COALESCE(is_met, false) = true
+        AND COALESCE(int_status, 1) = 1
+        AND last_trigger_ref IS NULL
+        AND (last_evaluated_on IS NULL OR last_evaluated_on < NOW() - INTERVAL '24 hours')`,
+    [orgId, [...new Set(assetIds)]],
+  );
+  for (const row of orphans) {
+    if (cleared.some((c) => c.cbm_id === row.cbm_id)) continue;
+    cleared.push(await clearLatchRow(row, orgId));
+  }
+
+  if (cleared.length) {
+    console.log(
+      `[CBM] healStaleLatches cleared ${cleared.length}: ${cleared.map((r) => r.cbm_id).join(', ')}`,
+    );
+  }
+  return cleared;
 };
 
 const createCbmInspection = async (rule, orgId, note) => {
@@ -223,32 +418,80 @@ exports.evaluateReadings = async (serverId, orgId, readings) => {
       continue;
     }
 
-    if (!met || rule.is_met) {
-      const status = met ? 'still_met' : 'not_met';
+    // Condition back to normal → always clear latch + close downtime
+    if (!met) {
       try {
-        if (!met) {
-          // Condition returned to normal → close open downtime
+        await productionModel.closeCbmBreak({
+          asset_id: rule.asset_id,
+          org_id: orgId,
+          cbm_id: rule.cbm_id,
+        });
+      } catch (err) {
+        console.error(`[CBM] ${rule.cbm_id} mach-avail: ${err.message}`);
+      }
+      await opcModel.saveRuleEvaluation(rule.cbm_id, {
+        value: raw,
+        isMet: false,
+        conditionMet: false,
+        outcome: 'not_met',
+        clearTriggerRef: true,
+      });
+      results.push({ cbm_id: rule.cbm_id, status: 'not_met', value: raw });
+      continue;
+    }
+
+    // Still latched — if linked maintenance/inspection already finished, drop the alert
+    // so the dashboard returns to normal. A later exceed will create fresh work.
+    if (rule.is_met) {
+      let workStillOpen = false;
+      try {
+        workStillOpen = await hasOpenCbmWork(rule, orgId);
+      } catch (err) {
+        console.error(`[CBM] ${rule.cbm_id} open-work check: ${err.message}`);
+        workStillOpen = true; // fail-safe: keep latch if we cannot tell
+      }
+
+      if (!workStillOpen && rule.last_trigger_ref) {
+        try {
           await productionModel.closeCbmBreak({
             asset_id: rule.asset_id,
             org_id: orgId,
             cbm_id: rule.cbm_id,
           });
-        } else {
-          // Still exceeded → keep / heal open downtime row
-          const unit = rule.unit ? ` ${rule.unit}` : '';
-          const note = `${rule.cbm_id}: ${rule.tag_name} = ${raw}${unit} (${rule.operator} ${[rule.value1, rule.value2].filter((v) => v != null).join(' / ')})`.slice(0, 250);
-          await productionModel.openCbmBreak({
-            asset_id: rule.asset_id,
-            org_id: orgId,
-            cbm_id: rule.cbm_id,
-            reason: note,
-          });
+        } catch (err) {
+          console.error(`[CBM] ${rule.cbm_id} mach-avail: ${err.message}`);
         }
+        await opcModel.saveRuleEvaluation(rule.cbm_id, {
+          value: raw,
+          isMet: false,
+          conditionMet: true,
+          outcome: 'cleared_after_work',
+          clearTriggerRef: true,
+        });
+        results.push({ cbm_id: rule.cbm_id, status: 'cleared_after_work', value: raw });
+        continue;
+      }
+
+      // Work still open (or no ref yet) and condition still exceeded → keep alert
+      try {
+        const unit = rule.unit ? ` ${rule.unit}` : '';
+        const note = `${rule.cbm_id}: ${rule.tag_name} = ${raw}${unit} (${rule.operator} ${[rule.value1, rule.value2].filter((v) => v != null).join(' / ')})`.slice(0, 250);
+        await productionModel.openCbmBreak({
+          asset_id: rule.asset_id,
+          org_id: orgId,
+          cbm_id: rule.cbm_id,
+          reason: note,
+        });
       } catch (err) {
         console.error(`[CBM] ${rule.cbm_id} mach-avail: ${err.message}`);
       }
-      await opcModel.saveRuleEvaluation(rule.cbm_id, { value: raw, isMet: met, outcome: status });
-      results.push({ cbm_id: rule.cbm_id, status, value: raw });
+      await opcModel.saveRuleEvaluation(rule.cbm_id, {
+        value: raw,
+        isMet: true,
+        conditionMet: true,
+        outcome: 'still_met',
+      });
+      results.push({ cbm_id: rule.cbm_id, status: 'still_met', value: raw });
       continue;
     }
 
@@ -285,6 +528,10 @@ exports.evaluateReadings = async (serverId, orgId, readings) => {
       outcome: outcome.status,
       triggerRef: outcome.status === 'created' ? outcome.ref : null,
     });
+    if (latched) {
+      // First exceed → push to mobile (Production Dashboard). Do not re-notify on still_met.
+      notifyCbmExceedMobile(rule, orgId, note, raw).catch(() => {});
+    }
     if (outcome.status === 'created') {
       // Inspection / maintenance lists are cached per org
       operationalCache.invalidateOrgCaches(orgId).catch(() => {});

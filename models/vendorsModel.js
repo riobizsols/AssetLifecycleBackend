@@ -152,9 +152,11 @@ const getVendorById = async (vendorId) => {
 };
 
 /**
- * Get vendors by supply type (product-based or service-based) using tblVendorProdService + tblProdServs.ps_type.
- * - product: vendors that have at least one linked prod_serv with ps_type = 'product'
- * - service: vendors that have at least one linked prod_serv with ps_type = 'service'
+ * Get vendors by supply type (product-based or service-based).
+ * Includes vendors that either:
+ * - have product_supply / service_supply flagged on tblVendors, OR
+ * - have at least one linked prod_serv with matching ps_type
+ * (New vendors often have the flag set before brand/model links exist.)
  * Vendors with both appear in both lists.
  * Scoped by organization only (same as getAllVendors).
  */
@@ -163,17 +165,43 @@ const getVendorsBySupplyType = async (org_id, supplyType, userBranchCode, hasSup
     return getAllVendors(org_id, userBranchCode, hasSuperAccess, false);
   }
   const psType = String(supplyType).toLowerCase();
+  const flagColumn = psType === 'service' ? 'service_supply' : 'product_supply';
   const dbPool = getDb();
+  await ensureVendorSupplyColumns(dbPool);
   const query = `
-    SELECT DISTINCT v.vendor_id, v.vendor_name, v.company_name, v.int_status, v.org_id, v.branch_code, v.created_on
+    SELECT DISTINCT
+      v.vendor_id,
+      v.vendor_name,
+      v.company_name,
+      v.int_status,
+      v.org_id,
+      v.branch_code,
+      v.created_on,
+      v.product_supply,
+      v.service_supply
     FROM "tblVendors" v
-    INNER JOIN "tblVendorProdService" vps ON v.vendor_id = vps.vendor_id AND vps.org_id = v.org_id
-    INNER JOIN "tblProdServs" ps ON vps.prod_serv_id = ps.prod_serv_id AND LOWER(TRIM(ps.ps_type)) = $2
-    WHERE v.org_id = $1 AND (v.int_status = 1 OR v.int_status IS NULL)
+    WHERE v.org_id = $1
+      AND (v.int_status = 1 OR v.int_status IS NULL)
+      AND (
+        COALESCE(v.${flagColumn}, false) = true
+        OR EXISTS (
+          SELECT 1
+            FROM "tblVendorProdService" vps
+            INNER JOIN "tblProdServs" ps
+              ON ps.prod_serv_id = vps.prod_serv_id
+             AND LOWER(TRIM(ps.ps_type)) = $2
+           WHERE vps.vendor_id = v.vendor_id
+             AND vps.org_id = v.org_id
+        )
+      )
     ORDER BY v.vendor_name ASC
   `;
   const result = await dbPool.query(query, [org_id, psType]);
-  return result.rows;
+  return result.rows.map((row) => ({
+    ...row,
+    product_supply: truthyFlag(row.product_supply),
+    service_supply: truthyFlag(row.service_supply),
+  }));
 };
 
 const createVendor = async (vendor) => {

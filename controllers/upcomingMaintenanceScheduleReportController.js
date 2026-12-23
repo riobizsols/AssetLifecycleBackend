@@ -17,7 +17,7 @@ function buildReportArgs(req) {
   return {
     orgId: orgIdFrom(req),
     assetTypeIds: model.parseAssetTypeIds(src.asset_type_ids || src.assetTypeIds),
-    period: src.period || 'upcoming_90',
+    period: src.period || 'upcoming_15',
     dateFrom: src.date_from || src.dateFrom || null,
     dateTo: src.date_to || src.dateTo || null,
     scheduleStatus: src.schedule_status || src.scheduleStatus || 'ALL',

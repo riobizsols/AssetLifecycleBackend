@@ -14,7 +14,8 @@ const SPC_FROM_REMARKS = `
   )
 `;
 
-function parseDays(value, fallback = 180) {
+/** Default idle threshold = 2 months (60 days) for Non-moving classification. */
+function parseDays(value, fallback = 60) {
   const n = parseInt(value, 10);
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
@@ -88,7 +89,9 @@ async function getSparePartManagementSummary(orgId, branchId = null, hasSuperAcc
 async function getSlowNonMovingInventory(opts = {}) {
   const db = getDb();
   const orgId = opts.orgId;
-  const thresholdDays = parseDays(opts.thresholdDays, 180);
+  // Non-moving: idle > threshold (default 60d / 2 months)
+  // Slow: idle > max(30, threshold/2); Fast: otherwise
+  const thresholdDays = parseDays(opts.thresholdDays, 60);
   const params = [orgId, thresholdDays];
   let branchSql = '';
   if (opts.branchId && !opts.hasSuperAccess) {

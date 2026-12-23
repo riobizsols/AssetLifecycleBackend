@@ -2,8 +2,17 @@ const { generateCustomIdForClient, syncJobRoleNavIdSequence } = require('./idGen
 
 const INVENTORY_GROUP_LABEL = 'Inventory';
 
+/** Hub labels for sidebar; granular apps remain for RBAC / Catalog tabs. */
 const INVENTORY_NAV_ITEMS = [
-  { app_id: 'INVENTORYCATEGORY', label: 'Category', sequence: 1 },
+  { app_id: 'INVENTORYCATEGORY', label: 'Catalog', sequence: 1 },
+  { app_id: 'ITEMSMASTER', label: 'Items', sequence: 2 },
+  { app_id: 'SUPPLIERS', label: 'Suppliers', sequence: 3 },
+  { app_id: 'ITEMBRAND', label: 'Brands', sequence: 4 },
+  { app_id: 'ATTRIBUTES', label: 'Attributes', sequence: 5 },
+  { app_id: 'ITEMATTRIBUTES', label: 'Item Attributes', sequence: 6 },
+  { app_id: 'ITEMCATMAP', label: 'Item Category Map', sequence: 7 },
+  { app_id: 'ITEMMANUFACTURERS', label: 'Manufacturers', sequence: 8 },
+  { app_id: 'ITEMMODELS', label: 'Item Models', sequence: 9 },
 ];
 
 const INVENTORY_APP_IDS = INVENTORY_NAV_ITEMS.map((item) => item.app_id);

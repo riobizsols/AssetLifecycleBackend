@@ -2,6 +2,13 @@ const { getDbFromContext } = require('../utils/dbContext');
 const { generateCustomId } = require('../utils/idGenerator');
 const { ensureProductionSchema } = require('../utils/ensureProductionSchema');
 const oee = require('../services/oeeCalculator');
+const {
+  formatIstTimestamp,
+  todayIstDate,
+  toIstDateString,
+  parseIstTimestamp,
+  IST_TZ,
+} = require('../utils/istTime');
 
 const getDb = () => getDbFromContext();
 
@@ -15,19 +22,58 @@ const orgFilter = (alias, orgId, params) => {
   return { sql: ` AND ${alias}.org_id = $${params.length}`, params };
 };
 
-/** Local wall-clock timestamp for Postgres `timestamp` columns (avoid toISOString UTC skew). */
+/** IST wall-clock timestamp for Postgres `timestamp` columns (production uses IST). */
 function formatLocalSqlTimestamp(value) {
-  const d = value instanceof Date ? value : new Date(value);
-  if (Number.isNaN(d.getTime())) return String(value);
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  return formatIstTimestamp(value instanceof Date ? value : new Date(value));
 }
 
-/** Local calendar date YYYY-MM-DD (avoid UTC toISOString day skew). */
+/** Calendar date YYYY-MM-DD in IST. */
 function localDateISO(value = new Date()) {
+  if (value == null) return todayIstDate();
+  if (value instanceof Date) return toIstDateString(value) || todayIstDate();
+  const s = String(value).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  return toIstDateString(s) || todayIstDate();
+}
+
+/** IST hour label HH:00 for a Date. */
+function istHourLabel(value) {
   const d = value instanceof Date ? value : new Date(value);
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const hour = new Intl.DateTimeFormat('en-GB', {
+    timeZone: IST_TZ,
+    hour: '2-digit',
+    hour12: false,
+  }).format(d);
+  return `${hour === '24' ? '00' : hour}:00`;
+}
+
+/**
+ * Align to the start of the current IST hour as an absolute Date, then step by hours.
+ */
+function istHourFloor(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: IST_TZ,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const get = (type) => parts.find((p) => p.type === type)?.value;
+  let hour = get('hour');
+  if (hour === '24') hour = '00';
+  return parseIstTimestamp(`${get('year')}-${get('month')}-${get('day')} ${hour}:00:00`);
+}
+
+/** Normalize tblMachAvail rows so naive timestamps are treated as IST wall-clock. */
+function normalizeBreaksIst(rows) {
+  return (rows || []).map((b) => ({
+    ...b,
+    break_start: parseIstTimestamp(b.break_start) || b.break_start,
+    break_end: b.break_end == null ? null : parseIstTimestamp(b.break_end) || b.break_end,
+  }));
 }
 
 /**
@@ -516,22 +562,24 @@ exports.dayWiseReport = async ({ orgId, from, to, assetId, lineId } = {}) => {
     ? shifts.reduce((sum, s) => sum + oee.shiftDurationMinutes(s.shift_start_time, s.shift_end_time), 0)
     : 8 * 60;
 
-  // Use local calendar bounds — toISOString() shifts IST evenings out of the query window
+  // IST calendar bounds as naive SQL timestamps (session TZ = Asia/Kolkata)
   const dayStart = `${fromDate} 00:00:00`;
-  const endBound = new Date(`${toDate}T00:00:00`);
-  endBound.setDate(endBound.getDate() + 1);
-  const dayEndExclusive = formatLocalSqlTimestamp(endBound);
-  const breaks = await loadBreaks(orgId, assetIds, dayStart, dayEndExclusive);
+  const toParts = String(toDate).slice(0, 10).split('-').map(Number);
+  const nextUtc = new Date(Date.UTC(toParts[0], toParts[1] - 1, toParts[2] + 1));
+  const dayEndExclusive = `${nextUtc.getUTCFullYear()}-${String(nextUtc.getUTCMonth() + 1).padStart(2, '0')}-${String(nextUtc.getUTCDate()).padStart(2, '0')} 00:00:00`;
+  const breaks = normalizeBreaksIst(
+    await loadBreaks(orgId, assetIds, dayStart, dayEndExclusive),
+  );
 
   const now = new Date();
   const days = [];
-  const cursor = new Date(`${fromDate}T00:00:00`);
-  const last = new Date(`${toDate}T00:00:00`);
-  while (cursor <= last) {
-    const y = cursor.getFullYear();
-    const m = String(cursor.getMonth() + 1).padStart(2, '0');
-    const d = String(cursor.getDate()).padStart(2, '0');
-    const dateStr = `${y}-${m}-${d}`;
+  const cursorParts = String(fromDate).slice(0, 10).split('-').map(Number);
+  const lastParts = String(toDate).slice(0, 10).split('-').map(Number);
+  let cursorUtc = Date.UTC(cursorParts[0], cursorParts[1] - 1, cursorParts[2]);
+  const lastUtc = Date.UTC(lastParts[0], lastParts[1] - 1, lastParts[2]);
+  while (cursorUtc <= lastUtc) {
+    const cur = new Date(cursorUtc);
+    const dateStr = `${cur.getUTCFullYear()}-${String(cur.getUTCMonth() + 1).padStart(2, '0')}-${String(cur.getUTCDate()).padStart(2, '0')}`;
     const win = oee.dayWindow(dateStr);
     // Availability still uses full planned day; MTBF elapsed caps today at now
     const mtbfWin = oee.capWindowAtNow(win.start, win.end, now);
@@ -564,14 +612,16 @@ exports.dayWiseReport = async ({ orgId, from, to, assetId, lineId } = {}) => {
     const avgAvail = perAsset.length
       ? perAsset.reduce((s, r) => s + r.availability, 0) / perAsset.length
       : 0;
+    const dayDown = perAsset.reduce((s, r) => s + (Number(r.downtime_minutes) || 0), 0);
 
     days.push({
       date: dateStr,
       planned_minutes: oee.round2(plannedPerDay),
+      downtime_minutes: oee.round2(dayDown),
       daywise_availability: oee.round2(avgAvail),
       assets: perAsset,
     });
-    cursor.setDate(cursor.getDate() + 1);
+    cursorUtc += 24 * 60 * 60 * 1000;
   }
 
   return { from: fromDate, to: toDate, planned_minutes_per_day: plannedPerDay, rows: days };
@@ -597,11 +647,13 @@ exports.shiftWiseReport = async ({ orgId, date, assetId, lineId } = {}) => {
     if (!maxEnd || w.window.end > maxEnd) maxEnd = w.window.end;
   }
   const breaks = minStart && maxEnd
-    ? await loadBreaks(
-      orgId,
-      assetIds,
-      formatLocalSqlTimestamp(minStart),
-      formatLocalSqlTimestamp(maxEnd),
+    ? normalizeBreaksIst(
+      await loadBreaks(
+        orgId,
+        assetIds,
+        formatLocalSqlTimestamp(minStart),
+        formatLocalSqlTimestamp(maxEnd),
+      ),
     )
     : [];
 
@@ -637,12 +689,14 @@ exports.shiftWiseReport = async ({ orgId, date, assetId, lineId } = {}) => {
     const avgAvail = perAsset.length
       ? perAsset.reduce((s, r) => s + r.availability, 0) / perAsset.length
       : 0;
+    const shiftDown = perAsset.reduce((s, r) => s + (Number(r.downtime_minutes) || 0), 0);
     return {
       shift_id: shift.shift_id,
       shift_name: shift.shift_name,
       shift_start_time: shift.shift_start_time,
       shift_end_time: shift.shift_end_time,
       planned_minutes: oee.round2(planned),
+      downtime_minutes: oee.round2(shiftDown),
       shiftwise_availability: oee.round2(avgAvail),
       assets: perAsset,
     };
@@ -705,11 +759,13 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
   }
 
   const breaks = window
-    ? await loadBreaks(
-      orgId,
-      [...new Set(allAssetIds)],
-      formatLocalSqlTimestamp(window.start),
-      formatLocalSqlTimestamp(window.end),
+    ? normalizeBreaksIst(
+      await loadBreaks(
+        orgId,
+        [...new Set(allAssetIds)],
+        formatLocalSqlTimestamp(window.start),
+        formatLocalSqlTimestamp(window.end),
+      ),
     )
     : [];
 
@@ -752,6 +808,17 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
     opcConnected = servers.rows.some((s) => s.is_fresh);
 
     if (allAssetIds.length) {
+      // Drop stuck alerts whose linked maintenance/inspection is already done
+      try {
+        const cbmEvaluator = require('../services/cbmEvaluator');
+        await cbmEvaluator.healStaleLatches({
+          orgId,
+          assetIds: [...new Set(allAssetIds)],
+        });
+      } catch (healErr) {
+        console.error('[dashboard] CBM healStaleLatches:', healErr.message || healErr);
+      }
+
       const cbm = await getDb().query(
         `SELECT c.cbm_id, c.asset_id, c.is_met, c.last_value, c.last_evaluated_on, c.last_triggered_on,
                 c.operator, c.value1, c.value2, c.condition,
@@ -765,9 +832,10 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
           LIMIT 50`,
         [[...new Set(allAssetIds)]],
       );
+      // Only currently exceeded rules — never pad with OK history (mobile treated those as active)
       topAlerts = cbm.rows
-        .filter((r) => r.is_met || r.last_value != null)
-        .slice(0, 5)
+        .filter((r) => !!r.is_met)
+        .slice(0, 8)
         .map((r) => ({
           cbm_id: r.cbm_id,
           asset_id: r.asset_id,
@@ -776,12 +844,13 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
           value: r.last_value,
           operator: r.operator,
           value1: r.value1,
+          value2: r.value2,
           condition: r.condition,
-          is_met: !!r.is_met,
-          severity: r.is_met ? 'alert' : 'ok',
+          is_met: true,
+          severity: 'alert',
           evaluated_on: r.last_evaluated_on,
         }));
-      metByAsset = new Set(cbm.rows.filter((r) => r.is_met).map((r) => r.asset_id));
+      metByAsset = new Set(topAlerts.map((r) => r.asset_id));
 
       try {
         const logs = await getDb().query(
@@ -929,9 +998,7 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
     });
   }
 
-  // Rolling availability — for "today" use last 12 wall-clock hours;
-  // for a historical dashboard date cover that full calendar day (12×2h buckets)
-  // so morning downtime (Hydraulic Press / Furnace) is not dropped.
+  // Rolling availability in IST — today: last 12 IST hours; historical date: full IST day (12×2h).
   const todayStr = localDateISO();
   const uniqueAssetIds = [...new Set(allAssetIds)];
   const isHistorical = prodDate < todayStr;
@@ -940,13 +1007,14 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
   let bucketMs;
   let bucketPlanned;
   if (isHistorical) {
-    const [y, mo, d] = String(prodDate).split('-').map(Number);
-    rollingStart = new Date(y, mo - 1, d, 0, 0, 0, 0);
-    rollingEnd = new Date(y, mo - 1, d + 1, 0, 0, 0, 0);
+    rollingStart = parseIstTimestamp(`${prodDate} 00:00:00`);
+    rollingEnd = new Date(rollingStart.getTime() + 24 * 60 * 60 * 1000);
     bucketMs = 2 * 60 * 60 * 1000;
     bucketPlanned = 120;
   } else {
-    rollingEnd = new Date();
+    const hourFloor = istHourFloor(new Date());
+    // End of current IST hour
+    rollingEnd = new Date(hourFloor.getTime() + 60 * 60 * 1000);
     rollingStart = new Date(rollingEnd.getTime() - 12 * 60 * 60 * 1000);
     bucketMs = 60 * 60 * 1000;
     bucketPlanned = 60;
@@ -955,11 +1023,13 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
   let rollingBreaks = [];
   try {
     rollingBreaks = uniqueAssetIds.length
-      ? await loadBreaks(
-        orgId,
-        uniqueAssetIds,
-        formatLocalSqlTimestamp(rollingStart),
-        formatLocalSqlTimestamp(rollingEnd),
+      ? normalizeBreaksIst(
+        await loadBreaks(
+          orgId,
+          uniqueAssetIds,
+          formatLocalSqlTimestamp(rollingStart),
+          formatLocalSqlTimestamp(rollingEnd),
+        ),
       )
       : [];
   } catch (_) {
@@ -967,18 +1037,8 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
   }
 
   for (let i = 0; i < 12; i += 1) {
-    let bucketStart;
-    let bucketEnd;
-    if (isHistorical) {
-      bucketStart = new Date(rollingStart.getTime() + i * bucketMs);
-      bucketEnd = new Date(bucketStart.getTime() + bucketMs);
-    } else {
-      bucketEnd = new Date(rollingEnd);
-      bucketEnd.setMinutes(0, 0, 0);
-      bucketEnd.setSeconds(0, 0);
-      bucketEnd.setHours(bucketEnd.getHours() - (11 - i) + 1);
-      bucketStart = new Date(bucketEnd.getTime() - bucketMs);
-    }
+    const bucketStart = new Date(rollingStart.getTime() + i * bucketMs);
+    const bucketEnd = new Date(bucketStart.getTime() + bucketMs);
     const machineCount = Math.max(uniqueAssetIds.length, 1);
     let downSum = 0;
     for (const assetId of uniqueAssetIds) {
@@ -992,7 +1052,8 @@ exports.getDashboard = async ({ orgId, lineId, date, shiftId } = {}) => {
     const avail = oee.availabilityPercent(bucketPlanned, avgDown);
     oee12h.push({
       hour: bucketStart.toISOString(),
-      label: `${String(bucketStart.getHours()).padStart(2, '0')}:00`,
+      label: istHourLabel(bucketStart),
+      timezone: 'IST',
       oee: oee.round2(avail),
       availability: oee.round2(avail),
       downtime_minutes: oee.round2(avgDown),

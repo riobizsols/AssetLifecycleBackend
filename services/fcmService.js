@@ -458,6 +458,64 @@ class FCMService {
     }
 
     /**
+     * Notify all active users in an org who have registered mobile FCM tokens.
+     * Used for live production / CBM condition alerts.
+     */
+    async sendNotificationToOrgUsers({
+        orgId,
+        title,
+        body,
+        data = {},
+        notificationType = 'cbm_alert',
+    }) {
+        if (!orgId) {
+            return { success: false, reason: 'orgId required' };
+        }
+        try {
+            const dbPool = getDb();
+            const { rows } = await dbPool.query(
+                `SELECT DISTINCT u.user_id
+                   FROM "tblUsers" u
+                   JOIN "tblFCMTokens" t ON t.user_id = u.user_id AND COALESCE(t.is_active, true) = true
+                  WHERE u.org_id = $1
+                    AND COALESCE(u.int_status, 1) = 1`,
+                [orgId],
+            );
+            const userIds = rows.map((r) => r.user_id).filter(Boolean);
+            if (!userIds.length) {
+                return { success: false, reason: 'No org users with device tokens', totalUsers: 0 };
+            }
+
+            const results = [];
+            for (const userId of userIds) {
+                try {
+                    const result = await this.sendNotificationToUser({
+                        userId,
+                        title,
+                        body,
+                        data,
+                        notificationType,
+                    });
+                    results.push({ userId, ...result });
+                } catch (error) {
+                    results.push({ userId, success: false, error: error.message });
+                }
+            }
+            const successCount = results.filter((r) => r.success).length;
+            return {
+                success: successCount > 0,
+                totalUsers: userIds.length,
+                successCount,
+                failureCount: userIds.length - successCount,
+                results,
+            };
+        } catch (error) {
+            console.error('Error sending notification to org users:', error);
+            throw error;
+        }
+    }
+
+    /**
      * Get current timestamp in Indian Standard Time (IST - UTC+5:30)
      * @returns {string} Timestamp in IST format (YYYY-MM-DD HH:mm:ss)
      */
