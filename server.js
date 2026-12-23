@@ -308,6 +308,7 @@ app.use("/api/inventory/categories", inventoryCategoryRoutes);
 app.use("/api/inventory/sub-categories", inventorySubCategoryRoutes);
 app.use("/api/opc", opcRoutes);
 app.use("/api/production", require("./routes/productionRoutes"));
+app.use("/api/ai/ocr", require("./routes/ocrRoutes"));
 app.use("/api/qa-audit", qaAuditReportRoutes);
 app.use("/api/spare-parts-report", sparePartsReportRoutes);
 

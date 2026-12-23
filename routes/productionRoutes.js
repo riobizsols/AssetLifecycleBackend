@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { protect } = require('../middlewares/authMiddleware');
 const ctrl = require('../controllers/productionController');
+const oeeExplainCtrl = require('../controllers/oeeExplainController');
 
 router.use(protect);
 
@@ -34,5 +35,8 @@ router.get('/reports/day-wise', ctrl.dayWiseReport);
 router.get('/reports/shift-wise', ctrl.shiftWiseReport);
 
 router.get('/dashboard', ctrl.getDashboard);
+
+router.get('/oee/explain/status', oeeExplainCtrl.status);
+router.post('/oee/explain', oeeExplainCtrl.explain);
 
 module.exports = router;
