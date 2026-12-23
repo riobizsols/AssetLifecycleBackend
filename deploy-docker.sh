@@ -33,6 +33,7 @@ export ENSURE_DATABASE_SSL=false
 # Self-hosted qwen2.5:3b on the shared Docker network. Jenkins ./deploy-docker.sh --all starts it.
 export ENSURE_OLLAMA=1
 export OLLAMA_CONTAINER=alm_ollama
+export OLLAMA_VOLUME=alm_ollama_data
 export OLLAMA_MODEL=qwen2.5:3b
 export LOCAL_LLM_BASE_URL_VALUE=http://alm_ollama:11434/v1
 

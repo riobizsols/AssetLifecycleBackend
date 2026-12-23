@@ -60,7 +60,7 @@ PGBOUNCER_COMPOSE_FILE="${PGBOUNCER_COMPOSE_FILE:-docker-compose.pgbouncer.yml}"
 ENSURE_PGBOUNCER="${ENSURE_PGBOUNCER:-}"
 ENSURE_OLLAMA="${ENSURE_OLLAMA:-0}"
 OLLAMA_CONTAINER="${OLLAMA_CONTAINER:-alm_ollama}"
-OLLAMA_VOLUME="${OLLAMA_VOLUME:-alm_ollama}"
+OLLAMA_VOLUME="${OLLAMA_VOLUME:-alm_ollama_data}"
 OLLAMA_IMAGE="${OLLAMA_IMAGE:-ollama/ollama}"
 OLLAMA_MODEL="${OLLAMA_MODEL:-qwen2.5:3b}"
 LOCAL_LLM_BASE_URL_VALUE="${LOCAL_LLM_BASE_URL_VALUE:-http://alm_ollama:11434/v1}"
@@ -425,9 +425,12 @@ ensure_ollama() {
   ensure_alm_shared_network
   docker volume create "$OLLAMA_VOLUME" >/dev/null
 
-  if ! docker inspect "$OLLAMA_CONTAINER" >/dev/null 2>&1; then
+  # Inspect must use --type=container. A volume with the same name would otherwise
+  # make `docker inspect alm_ollama` succeed even when the container does not exist.
+  if ! docker inspect --type=container "$OLLAMA_CONTAINER" >/dev/null 2>&1; then
     log "Ollama container ${OLLAMA_CONTAINER} not found — creating ${OLLAMA_IMAGE}..."
     docker pull "$OLLAMA_IMAGE"
+    docker rm -f "$OLLAMA_CONTAINER" >/dev/null 2>&1 || true
     docker run -d \
       --name "$OLLAMA_CONTAINER" \
       --restart unless-stopped \
