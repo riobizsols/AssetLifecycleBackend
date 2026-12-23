@@ -1,9 +1,13 @@
 const fcmService = require('./fcmService');
 const db = require('../config/db');
 const { getDbFromContext } = require('../utils/dbContext');
+const { normalizeWhatsAppPhone } = require('../utils/whatsappPhone');
 
 // Helper to get database (tenant or default)
 const getDb = () => getDbFromContext();
+
+// Primary system administrator for the acceptance step after the Maintenance Manager.
+const PRIMARY_SYSTEM_ADMIN_PHONE = '919677898085';
 
 class WorkflowNotificationService {
     /**
@@ -72,54 +76,16 @@ class WorkflowNotificationService {
                 branchId: workflowInfo.branch_id || null
             };
 
-            // Send notification to users with this job role in the asset's branch
-            const result = await fcmService.sendNotificationToRole(notificationData);
-
-            // Also notify System Administrators (JR001): they can approve any AP step
-            // and typically hold the active mobile tokens (normal maintenance + CBM).
-            let adminResult = null;
-            if (org_id) {
-                try {
-                    const admins = await getDb().query(
-                        `SELECT DISTINCT u.user_id
-                           FROM "tblUsers" u
-                           JOIN "tblUserJobRoles" ujr ON ujr.user_id = u.user_id
-                          WHERE u.org_id = $1
-                            AND ujr.job_role_id = 'JR001'
-                            AND COALESCE(u.int_status, 1) = 1`,
-                        [org_id],
-                    );
-                    // Avoid double-send if the step role already is JR001
-                    const stepAlreadyAdmin = String(job_role_id || '').trim().toUpperCase() === 'JR001';
-                    const adminSends = [];
-                    for (const row of admins.rows) {
-                        if (!row.user_id) continue;
-                        if (stepAlreadyAdmin) continue;
-                        adminSends.push(
-                            fcmService.sendNotificationToUser({
-                                userId: row.user_id,
-                                title: notificationData.title,
-                                body: notificationData.body,
-                                data: {
-                                    ...notificationData.data,
-                                    source: notificationData.data.source || 'maintenance',
-                                },
-                                notificationType: notificationData.notificationType,
-                            }),
-                        );
-                    }
-                    const adminResponses = await Promise.all(adminSends);
-                    adminResult = {
-                        totalUsers: adminResponses.length,
-                        successCount: adminResponses.filter((r) => r?.success).length,
-                        failureCount: adminResponses.filter((r) => !r?.success).length,
-                        results: adminResponses,
-                    };
-                    console.log(`Admin notification for wfamsd_id ${wfamsd_id}:`, adminResult);
-                } catch (adminErr) {
-                    console.error('Admin workflow notification failed:', adminErr?.message || adminErr);
-                }
-            }
+            // First approval step notifies the respective branch role.
+            // After that approver accepts, the next JR001 step notifies the primary system administrator.
+            const result = await this.sendApprovalStepNotification({
+                notificationData,
+                jobRoleId: job_role_id,
+                wfamshId: wfamsh_id,
+                sequence,
+                orgId: org_id,
+            });
+            const adminResult = result.adminResult || null;
 
             console.log(`Workflow notification sent for wfamsd_id ${wfamsd_id}:`, {
                 jobRoleId: job_role_id,
@@ -331,6 +297,80 @@ class WorkflowNotificationService {
      * @param {string} wfamsh_id - Workflow header ID
      * @param {string} org_id - Organization ID
      */
+    async resolvePrimarySystemAdmin(orgId) {
+        if (!orgId) return null;
+        const result = await getDb().query(
+            `SELECT DISTINCT u.user_id, u.whatsapp_phone, u.phone, e.phone_number
+               FROM "tblUsers" u
+               JOIN "tblUserJobRoles" ujr ON ujr.user_id = u.user_id
+               LEFT JOIN "tblEmployees" e ON e.emp_int_id = u.emp_int_id
+              WHERE u.org_id = $1
+                AND ujr.job_role_id = 'JR001'
+                AND COALESCE(u.int_status, 1) = 1`,
+            [orgId],
+        );
+        return result.rows.find((row) => {
+            const phones = [row.whatsapp_phone, row.phone, row.phone_number];
+            return phones.some((phone) => normalizeWhatsAppPhone(phone) === PRIMARY_SYSTEM_ADMIN_PHONE);
+        }) || null;
+    }
+
+    async hasEarlierWorkflowStep(wfamshId, sequence, orgId) {
+        if (!wfamshId || sequence == null || sequence === '' || !orgId) return false;
+        const result = await getDb().query(
+            `SELECT 1
+               FROM "tblWFAssetMaintSch_D"
+              WHERE wfamsh_id = $1
+                AND org_id = $2
+                AND sequence < $3
+              LIMIT 1`,
+            [wfamshId, orgId, Number(sequence)],
+        );
+        return result.rows.length > 0;
+    }
+
+    async sendApprovalStepNotification({ notificationData, jobRoleId, wfamshId, sequence, orgId }) {
+        const isAdminStep = String(jobRoleId || '').trim().toUpperCase() === 'JR001';
+        const followUpAdminStep = isAdminStep && await this.hasEarlierWorkflowStep(wfamshId, sequence, orgId);
+        if (!followUpAdminStep) {
+            return fcmService.sendNotificationToRole(notificationData);
+        }
+
+        const primaryAdmin = await this.resolvePrimarySystemAdmin(orgId);
+        if (!primaryAdmin?.user_id) {
+            console.warn(`Primary system administrator ${PRIMARY_SYSTEM_ADMIN_PHONE} was not found for org ${orgId}`);
+            return fcmService.sendNotificationToRole(notificationData);
+        }
+
+        const sendResult = await fcmService.sendNotificationToUser({
+            userId: primaryAdmin.user_id,
+            title: notificationData.title,
+            body: notificationData.body,
+            data: {
+                ...notificationData.data,
+                source: notificationData.data?.source || 'maintenance',
+            },
+            notificationType: notificationData.notificationType,
+        });
+        console.log(`Primary system administrator notification for ${wfamshId}:`, {
+            userId: primaryAdmin.user_id,
+            success: !!sendResult?.success,
+            whatsapp: sendResult?.whatsapp?.success || false,
+        });
+        return {
+            success: !!sendResult?.success,
+            totalUsers: 1,
+            successCount: sendResult?.success ? 1 : 0,
+            failureCount: sendResult?.success ? 0 : 1,
+            adminResult: {
+                userId: primaryAdmin.user_id,
+                phone: PRIMARY_SYSTEM_ADMIN_PHONE,
+                success: !!sendResult?.success,
+            },
+            results: [sendResult],
+        };
+    }
+
     async getWorkflowInfo(wfamsh_id, org_id) {
         try {
             const query = `
@@ -429,8 +469,15 @@ class WorkflowNotificationService {
                 branchId: workflowInfo.branch_id || null
             };
 
-            // Send notification to users with this job role in the asset's branch
-            const result = await fcmService.sendNotificationToRole(notificationData);
+            // First approval step notifies the respective branch role.
+            // After that approver accepts, the next JR001 step notifies the primary system administrator.
+            const result = await this.sendApprovalStepNotification({
+                notificationData,
+                jobRoleId: job_role_id,
+                wfamshId: wfamsh_id,
+                sequence,
+                orgId: org_id,
+            });
 
             console.log(`Breakdown workflow notification sent for wfamsd_id ${wfamsd_id}:`, {
                 jobRoleId: job_role_id,

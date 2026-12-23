@@ -208,6 +208,10 @@ app.use(
 
 // PORT is now imported from environment config
 
+// Meta calls this without a user login. Mount it before any /api router that
+// applies protect to every path, or Approve/Deny taps are rejected with 401.
+app.use("/api/webhooks/whatsapp", whatsappWebhookRoutes);
+
 app.use("/api/auth", authRoutes);
 app.use("/api/account-deletion", accountDeletionRoutes);
 app.use("/api/setup", setupWizardRoutes);
@@ -313,7 +317,8 @@ app.use("/api/audit-log-configs", auditLogConfigRoutes);
 app.use("/api/column-access-config", columnAccessConfigRoutes);
 app.use("/api/fcm", fcmRoutes);
 app.use("/api/whatsapp", whatsappRoutes);
-app.use("/api/webhooks/whatsapp", whatsappWebhookRoutes);
+app.use("/api/voice", require("./routes/voiceAssistantRoutes"));
+app.use("/api/rio-assistant", require("./routes/rioAssistantRoutes"));
 app.use("/api/cost-center-transfer", costCenterTransferRoutes);
 app.use("/api/internal", internalRoutes);
 app.use("/api/job-monitor", jobMonitorRoutes);

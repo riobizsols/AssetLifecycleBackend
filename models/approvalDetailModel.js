@@ -1504,6 +1504,8 @@ const getMaintenanceApprovals = async (
            jr.text as job_role_name,
            mt.text as maintenance_type_name,
            mt.text as maintenance_type,
+           wfd.notes as approval_notes,
+           wfd.notes as reason,
            -- Calculate days until due
            EXTRACT(DAY FROM (wfh.pl_sch_date - CURRENT_DATE)) as days_until_due,
            -- Calculate days until cutoff

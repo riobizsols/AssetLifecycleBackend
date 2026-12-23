@@ -7,6 +7,10 @@ const { getUserRoles } = require('../models/userJobRoleModel');
 const inspectionApprovalModel = require('../models/inspectionApprovalModel');
 const workflowNotificationService = require('./workflowNotificationService');
 const whatsappCloud = require('./whatsappCloudService');
+const { isInhouseMaintainedBy } = require('../utils/inhouseVendorUtils');
+
+const TECHNICIAN_REQUIRED_MESSAGE =
+  'No technician has been assigned. Please assign the technician first, then perform the operation.';
 
 function getDb() {
   return getDbFromContext();
@@ -241,6 +245,41 @@ async function applyInspectionAction({ orgId, user, approval, action, comments }
   return 'Inspection rejected.';
 }
 
+async function assertTechnicianAssigned(approval, orgId) {
+  if (!approval || approval.kind !== 'maintenance' || !approval.wfamsh_id) return;
+
+  const result = await getDb().query(
+    `SELECT h.emp_int_id,
+            CASE
+              WHEN h.maint_type_id = 'MT005' THEN 'Vendor'
+              ELSE COALESCE(atmf.maintained_by, 'Inhouse')
+            END AS maintained_by
+       FROM "tblWFAssetMaintSch_H" h
+       LEFT JOIN "tblATMaintFreq" atmf ON atmf.at_main_freq_id = h.at_main_freq_id
+      WHERE h.wfamsh_id = $1 AND h.org_id = $2
+      LIMIT 1`,
+    [approval.wfamsh_id, orgId],
+  );
+  const row = result.rows[0];
+  if (!row || !isInhouseMaintainedBy(row.maintained_by)) return;
+
+  const technicianId = row.emp_int_id && String(row.emp_int_id).trim();
+  let technicianActive = false;
+  if (technicianId) {
+    const emp = await getDb().query(
+      `SELECT emp_int_id FROM "tblEmployees" WHERE emp_int_id = $1 AND int_status = 1`,
+      [technicianId],
+    );
+    technicianActive = emp.rows.length > 0;
+  }
+
+  if (!technicianId || !technicianActive) {
+    const error = new Error(TECHNICIAN_REQUIRED_MESSAGE);
+    error.code = 'TECHNICIAN_REQUIRED';
+    throw error;
+  }
+}
+
 async function applyMaintenanceAction({ orgId, user, approval, action, comments }) {
   const { approveMaintenance, rejectMaintenance } = require('../models/approvalDetailModel');
   const targetId = approval.wfamsh_id || approval.asset_id;
@@ -306,6 +345,9 @@ async function applyApproval({ user, parsed, comments }) {
     );
     throw new Error('This approval link has expired. Open the app to act on it.');
   }
+
+  // Keep the Approve/Deny buttons usable until a technician is assigned.
+  await assertTechnicianAssigned(approval, approval.org_id || user.org_id);
 
   // Lock this token immediately so a second Approve/Deny tap cannot run in parallel
   const nextStatus = parsed.action === 'APPROVE' ? 'approved' : 'rejected';
@@ -416,9 +458,13 @@ async function handleIncomingMessage({ from, wamid, type, text, buttonPayload, i
     return { handled: true, message };
   } catch (error) {
     console.error('[WhatsApp] approval failed:', error.message);
+    const reply =
+      error.code === 'TECHNICIAN_REQUIRED'
+        ? error.message
+        : `Could not complete that action: ${error.message}`;
     await whatsappCloud.sendTextMessage({
       to: phone,
-      body: `Could not complete that action: ${error.message}`,
+      body: reply,
     });
     return { handled: false, reason: error.message };
   }
@@ -431,4 +477,5 @@ module.exports = {
   updateDeliveryStatus,
   handleIncomingMessage,
   findUserByPhone,
+  TECHNICIAN_REQUIRED_MESSAGE,
 };

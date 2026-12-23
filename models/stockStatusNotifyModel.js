@@ -1,9 +1,11 @@
 /**
- * Stock status notifications — Out of stock / Needs purchase.
+ * Stock status notifications — Out of stock / Needs purchase / Reorder.
  *
- * Creates rows in tblStockStatusNotify when available hits 0 or
- * available is at/below minimum_stock (and not zero). Dedupes by
- * notif_group_id so the same status does not spam.
+ * Creates rows in tblStockStatusNotify when:
+ *  - available hits 0 (OUT_OF_STOCK)
+ *  - available is at/below minimum_stock (NEEDS_PURCHASE)
+ *  - Fast-moving parts hit re_order_level (REORDER) — often-needed spares
+ * Dedupes by notif_group_id so the same status does not spam.
  */
 const { getDb } = require('../utils/dbContext');
 const fcmService = require('../services/fcmService');
@@ -52,6 +54,16 @@ async function ensureStockNotifyTable(db = getDb()) {
   await db.query(
     `CREATE INDEX IF NOT EXISTS idx_${TABLE}_group ON "${TABLE}" (notif_group_id)`,
   );
+  try {
+    await db.query(
+      `ALTER TABLE "${TABLE}" ADD COLUMN IF NOT EXISTS re_order_level INTEGER`,
+    );
+    await db.query(
+      `ALTER TABLE "${TABLE}" ADD COLUMN IF NOT EXISTS fsn_class VARCHAR(30)`,
+    );
+  } catch (_) {
+    /* older PG without IF NOT EXISTS on ADD COLUMN — ignore */
+  }
   tableReady = true;
 }
 
@@ -92,7 +104,13 @@ async function getRecipientUsers(db, orgId) {
         LEFT JOIN "tblJobRoleNav" n
           ON n.job_role_id = ujr.job_role_id
          AND COALESCE(n.int_status, 1) = 1
-         AND n.app_id IN ('OUTOFSTOCKREPORT', 'PURCHASEREQUIREMENTREPORT', 'SPAREPARTAPPROVAL')
+         AND n.app_id IN (
+           'OUTOFSTOCKREPORT',
+           'PURCHASEREQUIREMENTREPORT',
+           'SPAREPARTAPPROVAL',
+           'SPAREPARTMGMT',
+           'SPAREPARTLIST'
+         )
        WHERE u.int_status = 1
          AND u.emp_int_id IS NOT NULL
          AND (u.org_id = $1 OR u.org_id IS NULL)
@@ -107,30 +125,57 @@ async function getRecipientUsers(db, orgId) {
   return res.rows.filter((r) => r.user_id && r.emp_int_id);
 }
 
+const FSN_LOOKBACK_DAYS = 180;
+
 /**
- * Parts that are out of stock or at/below minimum stock (not zero).
+ * Parts that need a stock intimation:
+ *  OUT_OF_STOCK | NEEDS_PURCHASE (min) | REORDER (Fast movers at reorder level).
  */
 async function listAlertParts(db, orgId) {
   const res = await db.query(
     `
-      SELECT
-        c.spc_id AS part_code,
-        c.text AS description,
-        c.minimum_stock,
-        COALESCE(s.available_qty, 0)::int AS available
-      FROM "tblSPCategory" c
-      LEFT JOIN (
+      WITH stock AS (
         SELECT
           ind.spc_id,
           COUNT(*) FILTER (WHERE COALESCE(ind.is_used, 0) = 0)::int AS available_qty
         FROM "tblSPIndDet" ind
         WHERE ind.org_id = $1
         GROUP BY ind.spc_id
-      ) s ON s.spc_id = c.spc_id
+      ),
+      last_issue AS (
+        SELECT
+          COALESCE(
+            NULLIF(BTRIM((CASE
+              WHEN si.remarks ~ '^\\s*\\{' THEN si.remarks::json->>'spc_id'
+              ELSE NULL
+            END)), ''),
+            ind.spc_id
+          ) AS spc_id,
+          MAX(si.created_on) FILTER (WHERE si.status = 'IE') AS last_issue_on
+        FROM "tblSpareIssue" si
+        LEFT JOIN "tblSPIndDet" ind ON ind.spid_id = si.spid_id
+        WHERE si.org_id = $1
+        GROUP BY 1
+      )
+      SELECT
+        c.spc_id AS part_code,
+        c.text AS description,
+        c.minimum_stock,
+        c.re_order_level,
+        COALESCE(s.available_qty, 0)::int AS available,
+        CASE
+          WHEN li.last_issue_on IS NULL THEN 'Non-moving'
+          WHEN (CURRENT_DATE - li.last_issue_on::date) > $2 THEN 'Non-moving'
+          WHEN (CURRENT_DATE - li.last_issue_on::date) > GREATEST(30, ($2::int / 2)) THEN 'Slow'
+          ELSE 'Fast'
+        END AS fsn_class
+      FROM "tblSPCategory" c
+      LEFT JOIN stock s ON s.spc_id = c.spc_id
+      LEFT JOIN last_issue li ON li.spc_id = c.spc_id
       WHERE c.org_id = $1
         AND COALESCE(c.int_status, 1) = 1
     `,
-    [orgId],
+    [orgId, FSN_LOOKBACK_DAYS],
   );
 
   return res.rows
@@ -140,16 +185,37 @@ async function listAlertParts(db, orgId) {
         row.minimum_stock == null || row.minimum_stock === ''
           ? null
           : Number(row.minimum_stock);
+      const reorder =
+        row.re_order_level == null || row.re_order_level === ''
+          ? null
+          : Number(row.re_order_level);
       const hasMin = min != null && !Number.isNaN(min) && min > 0;
+      const hasReorder = reorder != null && !Number.isNaN(reorder) && reorder > 0;
+      const fsn = row.fsn_class || 'Non-moving';
       const isOutOfStock = available <= 0;
       const needsPurchase = hasMin && available > 0 && available <= min;
-      if (!isOutOfStock && !needsPurchase) return null;
-      const alertStatus = isOutOfStock ? 'OUT_OF_STOCK' : 'NEEDS_PURCHASE';
+      // Fast-moving often-needed parts: intimidate at reorder level (before min)
+      const needsReorder =
+        !isOutOfStock &&
+        !needsPurchase &&
+        hasReorder &&
+        available <= reorder &&
+        (fsn === 'Fast' || (hasMin && reorder > min));
+
+      if (!isOutOfStock && !needsPurchase && !needsReorder) return null;
+
+      let alertStatus = 'NEEDS_PURCHASE';
+      if (isOutOfStock) alertStatus = 'OUT_OF_STOCK';
+      else if (needsPurchase) alertStatus = 'NEEDS_PURCHASE';
+      else alertStatus = 'REORDER';
+
       return {
         spc_id: row.part_code,
         description: row.description || row.part_code,
         available,
         minimum_stock: hasMin ? min : null,
+        re_order_level: hasReorder ? reorder : null,
+        fsn_class: fsn,
         alert_status: alertStatus,
       };
     })
@@ -165,6 +231,18 @@ function buildMessage(part) {
       }).`,
       notificationType: 'stock_out_of_stock',
       workflowType: 'STOCK_OUT_OF_STOCK',
+      route: '/reports/purchase-requirement',
+    };
+  }
+  if (part.alert_status === 'REORDER') {
+    return {
+      title: 'Restock — Fast mover',
+      body: `${part.description} (${part.spc_id}) is Fast-moving and at/below reorder level — on hand ${part.available}, reorder ${part.re_order_level}${
+        part.minimum_stock != null ? `, minimum ${part.minimum_stock}` : ''
+      }. Restock now.`,
+      notificationType: 'stock_reorder',
+      workflowType: 'STOCK_REORDER',
+      route: '/spare-part-management',
     };
   }
   return {
@@ -172,10 +250,11 @@ function buildMessage(part) {
     body: `${part.description} (${part.spc_id}) needs purchase — available ${part.available}, minimum ${part.minimum_stock}.`,
     notificationType: 'stock_needs_purchase',
     workflowType: 'STOCK_NEEDS_PURCHASE',
+    route: '/reports/purchase-requirement',
   };
 }
 
-async function sendStockPush({ userId, title, body, notifyId, part, notificationType }) {
+async function sendStockPush({ userId, title, body, notifyId, part, notificationType, route }) {
   try {
     await ensurePushPreference(getDb(), userId, notificationType);
     const result = await fcmService.sendNotificationToUser({
@@ -188,9 +267,11 @@ async function sendStockPush({ userId, title, body, notifyId, part, notification
         spare_part_name: part.description || part.spc_id,
         description: part.description || part.spc_id,
         alert_status: part.alert_status,
+        fsn_class: part.fsn_class || null,
+        re_order_level: part.re_order_level != null ? String(part.re_order_level) : null,
         notification_type: notificationType,
         type: notificationType,
-        route: '/reports/purchase-requirement',
+        route: route || '/reports/purchase-requirement',
       },
       notificationType,
     });
@@ -219,7 +300,7 @@ async function ensureStockStatusNotificationsForOrg({ orgId }) {
 
   let created = 0;
   for (const part of parts) {
-    const { title, body, notificationType } = buildMessage(part);
+    const { title, body, notificationType, route } = buildMessage(part);
     const groupId = `SSN_${orgId}_${part.spc_id}_${part.alert_status}`;
 
     const existing = await db.query(
@@ -235,7 +316,30 @@ async function ensureStockStatusNotificationsForOrg({ orgId }) {
     );
 
     if (existing.rows.length) {
-      // Keep a single open row for this part/status; close any extras
+      // Refresh quantities on the open row; keep a single open row for this part/status
+      await db.query(
+        `
+          UPDATE "${TABLE}"
+             SET available_qty = $2,
+                 minimum_stock = $3,
+                 re_order_level = $4,
+                 fsn_class = $5,
+                 body = $6,
+                 title = $7,
+                 last_seen_on = CURRENT_TIMESTAMP,
+                 changed_on = CURRENT_TIMESTAMP
+           WHERE notify_id = $1
+        `,
+        [
+          existing.rows[0].notify_id,
+          part.available,
+          part.minimum_stock,
+          part.re_order_level,
+          part.fsn_class || null,
+          body,
+          title,
+        ],
+      );
       await db.query(
         `
           UPDATE "${TABLE}"
@@ -254,12 +358,12 @@ async function ensureStockStatusNotificationsForOrg({ orgId }) {
       `
         INSERT INTO "${TABLE}" (
           notify_id, notif_group_id, org_id, spc_id, part_name,
-          alert_status, available_qty, minimum_stock, status,
+          alert_status, available_qty, minimum_stock, re_order_level, fsn_class, status,
           title, body, emp_int_id, user_id, created_on
         ) VALUES (
           $1, $2, $3, $4, $5,
-          $6, $7, $8, 'NEW',
-          $9, $10, NULL, NULL, CURRENT_TIMESTAMP
+          $6, $7, $8, $9, $10, 'NEW',
+          $11, $12, NULL, NULL, CURRENT_TIMESTAMP
         )
       `,
       [
@@ -271,6 +375,8 @@ async function ensureStockStatusNotificationsForOrg({ orgId }) {
         part.alert_status,
         part.available,
         part.minimum_stock,
+        part.re_order_level,
+        part.fsn_class || null,
         title,
         body,
       ],
@@ -285,6 +391,7 @@ async function ensureStockStatusNotificationsForOrg({ orgId }) {
         notifyId,
         part,
         notificationType,
+        route,
       });
     }
   }
@@ -327,6 +434,8 @@ async function ensureStockStatusNotificationsForOrg({ orgId }) {
       alert_status: p.alert_status,
       available: p.available,
       minimum_stock: p.minimum_stock,
+      re_order_level: p.re_order_level,
+      fsn_class: p.fsn_class,
     })),
   };
 }
@@ -382,6 +491,8 @@ async function getStockStatusNotificationsByUser({
         n.alert_status,
         n.available_qty,
         n.minimum_stock,
+        n.re_order_level,
+        n.fsn_class,
         n.status,
         n.title,
         n.body,

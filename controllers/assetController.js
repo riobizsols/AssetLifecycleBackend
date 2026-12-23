@@ -1330,7 +1330,7 @@ const getAssetsWithFilters = async (req, res) => {
             }),
         );
 
-        const { data: responseBody } = await assetsDashboardCache.getOrSet(
+        const { data: cachedBody } = await assetsDashboardCache.getOrSet(
             cacheKey,
             assetsDashboardCache.getAssetsListTtlMs(),
             async () => {
@@ -1373,7 +1373,19 @@ const getAssetsWithFilters = async (req, res) => {
             },
         );
 
-        const rows = wantsPagination ? responseBody.rows : responseBody;
+        let responseBody = cachedBody;
+        let rows = wantsPagination ? cachedBody.rows : cachedBody;
+
+        // Attach per-asset health score (all tenants; computed for returned rows only)
+        try {
+            const assetHealthService = require('../services/assetHealthService');
+            rows = await assetHealthService.attachHealthScores(rows);
+            responseBody = wantsPagination
+                ? { ...cachedBody, rows }
+                : rows;
+        } catch (healthErr) {
+            console.warn('[AssetHealth] attach skipped:', healthErr.message);
+        }
 
         logAssetsRetrieved({
             operation: 'getAssetsWithFilters',
@@ -2871,6 +2883,25 @@ const getTop5AssetTypes = async (req, res) => {
   }
 };
 
+/** GET /api/assets/:id/health — factor breakdown for one asset (all tenants) */
+const getAssetHealth = async (req, res) => {
+  try {
+    const assetId = req.params.id || req.params.asset_id;
+    if (!assetId) {
+      return res.status(400).json({ success: false, error: 'asset id required' });
+    }
+    const assetHealthService = require('../services/assetHealthService');
+    const detail = await assetHealthService.getAssetHealthDetail(assetId);
+    if (!detail) {
+      return res.status(404).json({ success: false, error: 'Health score not available' });
+    }
+    return res.status(200).json({ success: true, data: detail });
+  } catch (err) {
+    console.error('[AssetHealth] detail failed:', err);
+    return res.status(500).json({ success: false, error: err.message || 'Failed to compute health' });
+  }
+};
+
 module.exports = {
   getAllAssets,
   addAsset,
@@ -2878,6 +2909,7 @@ module.exports = {
   updateAsset,
   getPotentialParentAssets,
   getAssetById,
+  getAssetHealth,
   getAssetsByAssetType,
   getPrinterAssets,
   getAssetsByBranch,

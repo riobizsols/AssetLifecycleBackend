@@ -230,7 +230,7 @@ class CronService {
             });
 
             console.log('📅 [CRON] Stock Status Notification Trigger: Scheduled daily at 8:00 AM (IST)');
-            console.log('   → Creates notifications when parts become out of stock or need purchase');
+            console.log('   → Creates notifications for out of stock, below minimum, and Fast-mover reorder level');
         } catch (error) {
             console.error('❌ [CRON] Failed to schedule stock status notification trigger:', error.message);
         }

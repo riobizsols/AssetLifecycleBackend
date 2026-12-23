@@ -54,6 +54,9 @@ const {
   getConsumption: getSparePartConsumption,
   getEquipmentWise,
   getHoldDuration,
+  getForecast: getSparePartForecast,
+  getRestockAlerts,
+  acknowledgeRestockAlert,
 } = require('../controllers/sparePartManagementController');
 const {
   getSparePartsReportFilterOptions,
@@ -122,6 +125,9 @@ router.get('/management/slow-non-moving', getSlowNonMoving);
 router.get('/management/consumption', getSparePartConsumption);
 router.get('/management/equipment-wise', getEquipmentWise);
 router.get('/management/hold-duration', getHoldDuration);
+router.get('/management/forecast', getSparePartForecast);
+router.get('/management/restock-alerts', getRestockAlerts);
+router.post('/management/restock-alerts/:alert_id/ack', acknowledgeRestockAlert);
 
 router.get('/report/filter-options', getSparePartsReportFilterOptions);
 router.get('/report', getSparePartsReport);
