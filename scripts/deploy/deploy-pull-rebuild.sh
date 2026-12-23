@@ -58,6 +58,12 @@ REDIS_COMPOSE_FILE="${REDIS_COMPOSE_FILE:-docker-compose.redis.yml}"
 PGBOUNCER_CONTAINER="${PGBOUNCER_CONTAINER:-alm_pgbouncer}"
 PGBOUNCER_COMPOSE_FILE="${PGBOUNCER_COMPOSE_FILE:-docker-compose.pgbouncer.yml}"
 ENSURE_PGBOUNCER="${ENSURE_PGBOUNCER:-}"
+ENSURE_OLLAMA="${ENSURE_OLLAMA:-0}"
+OLLAMA_CONTAINER="${OLLAMA_CONTAINER:-alm_ollama}"
+OLLAMA_VOLUME="${OLLAMA_VOLUME:-alm_ollama}"
+OLLAMA_IMAGE="${OLLAMA_IMAGE:-ollama/ollama}"
+OLLAMA_MODEL="${OLLAMA_MODEL:-qwen2.5:3b}"
+LOCAL_LLM_BASE_URL_VALUE="${LOCAL_LLM_BASE_URL_VALUE:-http://alm_ollama:11434/v1}"
 HEALTH_WAIT_SECS="${HEALTH_WAIT_SECS:-90}"
 STASH_MESSAGE_PREFIX="${STASH_MESSAGE_PREFIX:-auto-stash before deploy}"
 # Skip frontend docker rebuild when git HEAD is unchanged after pull (huge time saver).
@@ -406,6 +412,94 @@ ensure_redis() {
 
   docker network connect "$ALM_SHARED_NETWORK" "$REDIS_CONTAINER" 2>/dev/null \
     || log "Note: ${REDIS_CONTAINER} likely already on ${ALM_SHARED_NETWORK} (OK)."
+}
+
+# Shared Ollama runtime for Feature 7. Not published on the host; backend reaches
+# it as http://alm_ollama:11434 on alm-shared. Model files persist in volume alm_ollama.
+ensure_ollama() {
+  if [[ "$ENSURE_OLLAMA" != "1" ]]; then
+    log "ENSURE_OLLAMA=0 — skipping Ollama setup"
+    return
+  fi
+
+  ensure_alm_shared_network
+  docker volume create "$OLLAMA_VOLUME" >/dev/null
+
+  if ! docker inspect "$OLLAMA_CONTAINER" >/dev/null 2>&1; then
+    log "Ollama container ${OLLAMA_CONTAINER} not found — creating ${OLLAMA_IMAGE}..."
+    docker pull "$OLLAMA_IMAGE"
+    docker run -d \
+      --name "$OLLAMA_CONTAINER" \
+      --restart unless-stopped \
+      --network "$ALM_SHARED_NETWORK" \
+      -e OLLAMA_NUM_PARALLEL=1 \
+      -e OLLAMA_MAX_LOADED_MODELS=1 \
+      -e OLLAMA_KEEP_ALIVE=5m \
+      -v "${OLLAMA_VOLUME}:/root/.ollama" \
+      "$OLLAMA_IMAGE"
+  elif ! container_is_running "$OLLAMA_CONTAINER"; then
+    log "Starting stopped Ollama container ${OLLAMA_CONTAINER}..."
+    docker start "$OLLAMA_CONTAINER"
+  else
+    log "Ollama ${OLLAMA_CONTAINER} already running — reusing existing container"
+  fi
+
+  docker network connect "$ALM_SHARED_NETWORK" "$OLLAMA_CONTAINER" 2>/dev/null \
+    || log "Note: ${OLLAMA_CONTAINER} likely already on ${ALM_SHARED_NETWORK} (OK)."
+
+  local waited=0
+  until docker exec "$OLLAMA_CONTAINER" ollama list >/dev/null 2>&1; do
+    waited=$((waited + 2))
+    if [[ "$waited" -ge 60 ]]; then
+      log "WARN: Ollama ${OLLAMA_CONTAINER} did not become ready — Feature 7 will use grounded rules"
+      return
+    fi
+    sleep 2
+  done
+
+  if docker exec "$OLLAMA_CONTAINER" ollama list 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "$OLLAMA_MODEL"; then
+    log "Ollama model ${OLLAMA_MODEL} already present"
+  else
+    log "Pulling Ollama model ${OLLAMA_MODEL} (first deploy can take several minutes)..."
+    if docker exec "$OLLAMA_CONTAINER" ollama pull "$OLLAMA_MODEL"; then
+      log "Ollama model ${OLLAMA_MODEL} is ready"
+    else
+      log "WARN: failed to pull ${OLLAMA_MODEL} — Feature 7 will use grounded rules until the model is present"
+    fi
+  fi
+}
+
+ensure_llm_env_files() {
+  local dir="${1:-$BACKEND_DIR}"
+  if [[ "$ENSURE_OLLAMA" != "1" ]]; then
+    return
+  fi
+
+  upsert_llm_kv() {
+    local file="$1"
+    local key="$2"
+    local value="$3"
+    [[ -f "$file" ]] || touch "$file"
+    if grep -qE "^${key}=" "$file" 2>/dev/null; then
+      sed -i.bak "s|^${key}=.*|${key}=${value}|" "$file" && rm -f "${file}.bak"
+    else
+      printf '\n%s=%s\n' "$key" "$value" >> "$file"
+    fi
+  }
+
+  local f
+  for f in "${dir}/.env.production" "${dir}/.env"; do
+    [[ -f "$f" || "$f" == "${dir}/.env.production" ]] || continue
+    log "Ensuring self-hosted LLM settings in $(basename "$f") (${LOCAL_LLM_BASE_URL_VALUE}, model=${OLLAMA_MODEL})"
+    upsert_llm_kv "$f" "AI_LLM_ENABLED" "true"
+    upsert_llm_kv "$f" "AI_LLM_PROVIDER" "local"
+    upsert_llm_kv "$f" "LOCAL_LLM_BASE_URL" "$LOCAL_LLM_BASE_URL_VALUE"
+    upsert_llm_kv "$f" "LOCAL_LLM_MODEL" "$OLLAMA_MODEL"
+    upsert_llm_kv "$f" "LOCAL_LLM_API_KEY" "local"
+    upsert_llm_kv "$f" "AI_EXPLAIN_TIMEOUT_MS" "120000"
+    upsert_llm_kv "$f" "AI_EXPLAIN_CACHE_TTL_MS" "180000"
+    upsert_llm_kv "$f" "AI_EXPLAIN_MAX_PER_MIN" "20"
+  done
 }
 
 run_node() {
@@ -788,9 +882,11 @@ main() {
 
     ensure_compose_env_complete "$BACKEND_DIR"
     ensure_minio_env_files "$BACKEND_DIR"
+    ensure_llm_env_files "$BACKEND_DIR"
     ensure_alm_shared_network
     ensure_redis
     ensure_pgbouncer
+    ensure_ollama
     compose_v1_remove_container_if_exists "$compose_cmd" "$BACKEND_CONTAINER_NAME"
     remove_named_container_if_exists "$BACKEND_CONTAINER_NAME"
     compose_up "$BACKEND_DIR" "backend" "alm-backend"

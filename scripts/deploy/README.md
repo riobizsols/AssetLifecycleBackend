@@ -83,6 +83,7 @@ cd ~/tenant-ALM-Wildcard/backend
 2. `git pull`
 3. `stash pop`
 4. Ensure shared network `alm-shared` and reuse/create `alm_redis` (Redis is **not** recreated on every backend deploy)
+5. Tenant deploy also ensures `alm_ollama` and pulls `qwen2.5:3b` for Feature 7
 5. Remove old backend/frontend containers by name (Compose v1 + v2 safe)
 6. `docker compose up -d --build --force-recreate` for the target service only
 7. HTTP health check
