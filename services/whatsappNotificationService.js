@@ -58,6 +58,44 @@ async function getUserWhatsAppProfile(userId) {
  * On login: copy the user's stored phone (user/employee) into WhatsApp fields
  * and auto-enable alerts so workflow mediators get messages without a settings UI.
  */
+async function findOtherWhatsAppOwner(phone, userId, dbPool = null) {
+  const normalized = normalizeWhatsAppPhone(phone);
+  if (!normalized || !userId) return null;
+  const pool = dbPool || getDb();
+  const result = await pool.query(
+    `SELECT user_id, full_name
+       FROM "tblUsers"
+      WHERE user_id <> $1
+        AND COALESCE(int_status, 1) = 1
+        AND COALESCE(whatsapp_opted_in, false) = true
+        AND regexp_replace(COALESCE(whatsapp_phone, ''), '\\D', '', 'g') = $2
+      LIMIT 1`,
+    [userId, normalized],
+  );
+  return result.rows[0] || null;
+}
+
+async function logSkippedSend({ userId, orgId, phone, notificationType, title, body, reason }) {
+  if (!APPROVAL_TYPES.has(notificationType)) return;
+  try {
+    await logMessage({
+      messageId: newId('WAM'),
+      userId,
+      orgId: orgId || null,
+      direction: 'out',
+      phone: phone || 'unknown',
+      notificationType,
+      title: title || null,
+      body: body || null,
+      payload: { skipped: true },
+      status: 'skipped',
+      errorMessage: reason || 'WhatsApp approval send skipped',
+    });
+  } catch (logErr) {
+    console.warn('[WhatsApp] skipped-send log failed:', logErr.message);
+  }
+}
+
 async function syncWhatsAppPhoneOnLogin(userId, dbPool = null) {
   if (!userId) return null;
   const pool = dbPool || getDb();
@@ -80,6 +118,15 @@ async function syncWhatsAppPhoneOnLogin(userId, dbPool = null) {
   const phone = normalizeWhatsAppPhone(rawPhone);
   if (!phone) {
     return { userId, synced: false, reason: 'No phone on user/employee record' };
+  }
+
+  const otherOwner = await findOtherWhatsAppOwner(phone, userId, pool);
+  if (otherOwner) {
+    return {
+      userId,
+      synced: false,
+      reason: `WhatsApp number already belongs to ${otherOwner.user_id}`,
+    };
   }
 
   await pool.query(
@@ -196,6 +243,15 @@ async function sendToUser({ userId, title, body, data = {}, notificationType }) 
     // Auto-enable from stored login/user phone — no separate WhatsApp settings step
     let phone = normalizeWhatsAppPhone(profile.whatsapp_phone || profile.phone);
     if (!phone) {
+      await logSkippedSend({
+        userId,
+        orgId: profile.org_id,
+        phone: null,
+        notificationType,
+        title,
+        body,
+        reason: 'No WhatsApp number on file',
+      });
       return { success: false, reason: 'No WhatsApp number on file' };
     }
     if (!profile.whatsapp_opted_in || !profile.whatsapp_phone) {
@@ -208,8 +264,34 @@ async function sendToUser({ userId, title, body, data = {}, notificationType }) 
       }
     }
 
+    const otherOwner = await findOtherWhatsAppOwner(phone, userId);
+    if (otherOwner) {
+      const reason = `WhatsApp number already belongs to ${otherOwner.user_id}`;
+      await logSkippedSend({
+        userId,
+        orgId: profile.org_id,
+        phone,
+        notificationType,
+        title,
+        body,
+        reason,
+      });
+      return { success: false, reason };
+    }
+
     const enabled = await isWhatsAppEnabledForType(userId, notificationType);
-    if (!enabled) return { success: false, reason: 'WhatsApp disabled for this notification type' };
+    if (!enabled) {
+      await logSkippedSend({
+        userId,
+        orgId: profile.org_id,
+        phone,
+        notificationType,
+        title,
+        body,
+        reason: 'WhatsApp disabled for this notification type',
+      });
+      return { success: false, reason: 'WhatsApp disabled for this notification type' };
+    }
 
     const messageTitle = title || 'Asset Lifecycle';
     const messageBody = body || '';
@@ -318,6 +400,15 @@ async function sendToUser({ userId, title, body, data = {}, notificationType }) 
     };
   } catch (error) {
     console.error('[WhatsApp] sendToUser error:', error.message);
+    await logSkippedSend({
+      userId,
+      orgId: null,
+      phone: null,
+      notificationType,
+      title,
+      body,
+      reason: error.message,
+    });
     return { success: false, reason: error.message };
   }
 }
@@ -391,6 +482,7 @@ module.exports = {
   getUserWhatsAppProfile,
   upsertProfile,
   syncWhatsAppPhoneOnLogin,
+  findOtherWhatsAppOwner,
   listMessages,
   isWhatsAppEnabledForType,
   logMessage,

@@ -82,6 +82,9 @@ router.delete("/:asset_id", controller.deleteAsset);
 // GET /api/assets/printers - Get printer assets using organization settings
 router.get("/printers", controller.getPrinterAssets);
 
+// Health score detail must be before GET /:id
+router.get("/:id/health", controller.getAssetHealth);
+
 // Document list/upload must be before GET /:id
 router.post("/:asset_id/docs/upload", (req, res, next) => {
   req.body = req.body || {};

@@ -60,6 +60,7 @@ const defaultPrefixes = {
     'sp_issue': 'SPI',
     'spare_store': 'SS',
     'sp_store': 'SS',
+    'spare_restock_alert': 'SRA',
     'sp_brand': 'SPB',
     'sp_model': 'SPBM',
     // EIM item master
@@ -286,6 +287,7 @@ async function generateCustomIdWithDb(dbPool, tableKey, padLength = 3) {
         'sp_issue': 'tblSpareIssue',
         'spare_store': 'tblSpareStore',
         'sp_store': 'tblSpareStore',
+        'spare_restock_alert': 'tblSpareRestockAlert',
         'ams': 'tblAssetMaintSch',
         'asset_maint_sch': 'tblAssetMaintSch',
         'wfamsh': 'tblWFAssetMaintSch_H',
@@ -405,6 +407,7 @@ async function generateCustomIdWithDb(dbPool, tableKey, padLength = 3) {
         'sp_issue': 'si_id',
         'spare_store': 'ss_id',
         'sp_store': 'ss_id',
+        'spare_restock_alert': 'alert_id',
         'ams': 'ams_id',
         'asset_maint_sch': 'ams_id',
         'wfamsh': 'wfamsh_id',

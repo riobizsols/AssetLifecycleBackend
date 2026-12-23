@@ -657,11 +657,21 @@ exports.shiftWiseReport = async ({ orgId, date, assetId, lineId } = {}) => {
     )
     : [];
 
+  const now = new Date();
   const rows = windows.map(({ shift, window, planned }) => {
+    // Availability uses full shift window; MTBF elapsed caps an in-progress shift at now
+    const mtbfWin = oee.capWindowAtNow(window.start, window.end, now);
+
     const perAsset = assets.map((asset) => {
       const assetBreaks = breaks.filter((b) => b.asset_id === asset.asset_id);
       const downtime = oee.downtimeMinutesInWindow(assetBreaks, window.start, window.end);
       const availability = oee.availabilityPercent(planned, downtime);
+
+      const mtbfDowntime = oee.downtimeMinutesInWindow(assetBreaks, mtbfWin.start, mtbfWin.end);
+      const failures = oee.failureCountInWindow(assetBreaks, mtbfWin.start, mtbfWin.end);
+      const operating = Math.max(0, mtbfWin.elapsedMinutes - mtbfDowntime);
+      const mtbf = oee.mtbfMinutes(operating, failures);
+
       return {
         asset_id: asset.asset_id,
         asset_name: asset.asset_name,
@@ -669,6 +679,11 @@ exports.shiftWiseReport = async ({ orgId, date, assetId, lineId } = {}) => {
         downtime_minutes: oee.round2(downtime),
         available_minutes: oee.round2(Math.max(0, planned - downtime)),
         availability: oee.round2(availability),
+        mtbf_minutes: mtbf,
+        mtbf_operating_minutes: oee.round2(operating),
+        mtbf_failures: failures,
+        mtbf_elapsed_minutes: oee.round2(mtbfWin.elapsedMinutes),
+        mtbf_downtime_minutes: oee.round2(mtbfDowntime),
       };
     });
     const avgAvail = perAsset.length

@@ -505,16 +505,26 @@ const getUserNotifications = async (req, res) => {
 
     const formattedStockStatusNotifications = (stockStatusNotifications || []).map(
       (notification) => {
-        const isOut = String(notification.alert_status || '').toUpperCase() === 'OUT_OF_STOCK';
-        const workflowType = isOut ? 'STOCK_OUT_OF_STOCK' : 'STOCK_NEEDS_PURCHASE';
-        const maintenanceType = isOut ? 'Out of stock' : 'Needs purchase';
+        const statusKey = String(notification.alert_status || '').toUpperCase();
+        const isOut = statusKey === 'OUT_OF_STOCK';
+        const isReorder = statusKey === 'REORDER';
+        const workflowType = isOut
+          ? 'STOCK_OUT_OF_STOCK'
+          : isReorder
+            ? 'STOCK_REORDER'
+            : 'STOCK_NEEDS_PURCHASE';
+        const maintenanceType = isOut
+          ? 'Out of stock'
+          : isReorder
+            ? 'Restock — Fast mover'
+            : 'Needs purchase';
         const status = String(notification.status || 'NEW').toUpperCase();
         return {
           id: notification.notify_id,
           wfamshId: null,
           workflowId: notification.notify_id,
           workflowType,
-          route: '/reports/purchase-requirement',
+          route: isReorder ? '/spare-part-management' : '/reports/purchase-requirement',
           userId,
           userName: 'Stock Alert',
           userEmail: null,
@@ -523,7 +533,7 @@ const getUserNotifications = async (req, res) => {
           cutoffDate: notification.created_on,
           daysUntilDue: 0,
           daysUntilCutoff: 999,
-          isUrgent: false,
+          isUrgent: isOut || isReorder,
           isOverdue: false,
           maintenanceType,
           assetId: null,
@@ -540,6 +550,8 @@ const getUserNotifications = async (req, res) => {
           body: notification.body || '',
           availableQty: notification.available_qty,
           minimumStock: notification.minimum_stock,
+          reOrderLevel: notification.re_order_level,
+          fsnClass: notification.fsn_class,
         };
       },
     );

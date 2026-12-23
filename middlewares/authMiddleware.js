@@ -179,6 +179,11 @@ async function buildUserContext(decoded, dbPool, isTenant) {
 }
 
 const protect = async (req, res, next) => {
+    const requestPath = String(req.originalUrl || req.url || '');
+    if (requestPath.startsWith('/api/webhooks/whatsapp')) {
+        return next();
+    }
+
     const authHeader = req.headers.authorization;
 
     if (!authHeader || !authHeader.startsWith('Bearer ')) {

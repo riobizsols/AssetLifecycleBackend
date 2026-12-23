@@ -377,11 +377,19 @@ const triggerBreakdownWorkflow = async (
     abr_id,
     assetRow,
     existingSchedule,
+    description = null,
   },
 ) => {
   const nowDate = new Date();
   const nowISODateOnly = todayIstDate();
   let maintenanceResult = null;
+  const reasonNote = String(description || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 240);
+  const breakdownNote = reasonNote
+    ? `Breakdown ${abr_id}: ${reasonNote}`
+    : `Breakdown ${abr_id}`;
 
   // Determine if workflow applies (by asset type)
   let hasWorkflow = false;
@@ -546,7 +554,7 @@ const triggerBreakdownWorkflow = async (
           dept_id: deptToUse,
           sequence: seq.seqs_no,
           status: i === 0 ? "AP" : "IN",
-          notes: `Breakdown ${abr_id}`,
+          notes: breakdownNote,
           created_by: reported_by,
           org_id,
         }, client);
@@ -569,7 +577,7 @@ const triggerBreakdownWorkflow = async (
         vendor_id: provider.vendorId,
         at_main_freq_id: provider.atMainFreqId,
         maintained_by: provider.maintainedBy,
-        notes: `Breakdown Maintenance - ${abr_id}`,
+        notes: `Breakdown Maintenance - ${abr_id}${reasonNote ? `: ${reasonNote}` : ''}`,
         status: "IN",
         act_maint_st_date: nowISODateOnly,
         created_by: reported_by,
@@ -756,6 +764,7 @@ const createBreakdownReport = async (breakdownData) => {
         abr_id,
         assetRow,
         existingSchedule,
+        description,
       });
     }
 
